@@ -1,0 +1,316 @@
+//! `Arg`: one flag, option or positional argument of a `Command`.
+
+/// What an argument takes from the command line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// `--name`: on or off.
+    Flag,
+    /// `--name`, repeatable: how many times (`-vvv` is 3).
+    Count,
+    /// `--name <VALUE>`.
+    Option,
+    /// A bare value, by position.
+    Positional,
+}
+
+/// The values an option or positional accepts, checked while parsing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ValueType {
+    /// Any text.
+    Str,
+    /// A whole number (`i64`): `-3`, `42`.
+    Int,
+    /// A number (`f64`): `2.5`, `-1e3`, `7`.
+    Float,
+}
+
+/// One argument of a `Command`. Builder methods return the changed copy.
+///
+/// ```nabi
+/// let a = cli::Arg::option("output").short('o').value_name("FILE").help("Where to write");
+/// assert(a.name() == "output");
+/// ```
+#[derive(Clone, Debug)]
+pub struct Arg {
+    pub(pkg) name: str;
+    pub(pkg) kind: Kind;
+    pub(pkg) short: char | none = none;
+    pub(pkg) long: str | none = none;
+    pub(pkg) help: str = "";
+    pub(pkg) value_name: str = "";
+    pub(pkg) defaults: List<str>;
+    pub(pkg) env: str | none = none;
+    pub(pkg) choices: List<str>;
+    pub(pkg) required: bool = false;
+    pub(pkg) multiple: bool = false;
+    pub(pkg) hidden: bool = false;
+    pub(pkg) global: bool = false;
+    pub(pkg) aliases: List<str>;
+    pub(pkg) short_aliases: List<char>;
+    pub(pkg) conflicts: List<str>;
+    pub(pkg) requires: List<str>;
+    pub(pkg) ty: ValueType = ValueType::Str;
+}
+
+impl Arg {
+    fn make(name: str, kind: Kind) -> Arg {
+        let long: str | none = if kind == Kind::Positional { none } else { name };
+        Arg {
+            name: name,
+            kind: kind,
+            long: long,
+            defaults: List::new(),
+            choices: List::new(),
+            aliases: List::new(),
+            short_aliases: List::new(),
+            conflicts: List::new(),
+            requires: List::new(),
+        }
+    }
+
+    /// A flag `--name`, off unless given. Read it with `Matches::flag`.
+    ///
+    /// ```nabi
+    /// let m = try! cli::Command::new("t").arg(cli::Arg::flag("force")).parse_from(["--force"]);
+    /// assert(m.flag("force"));
+    /// ```
+    pub fn flag(name: str) -> Arg { Arg::make(name, Kind::Flag) }
+
+    /// A flag that counts its uses: `-vvv` is 3. Read it with
+    /// `Matches::count`.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::count("verbose").short('v'));
+    /// assert((try! c.parse_from(["-vvv"])).count("verbose") == 3);
+    /// ```
+    pub fn count(name: str) -> Arg { Arg::make(name, Kind::Count) }
+
+    /// An option `--name <VALUE>` (also `--name=VALUE`). Read it with
+    /// `Matches::get`.
+    ///
+    /// ```nabi
+    /// let m = try! cli::Command::new("t").arg(cli::Arg::option("out")).parse_from(["--out=a.txt"]);
+    /// assert(m.get("out") == "a.txt");
+    /// ```
+    pub fn option(name: str) -> Arg { Arg::make(name, Kind::Option) }
+
+    /// A positional argument, filled in the order the arguments were
+    /// added. Optional unless `required`.
+    ///
+    /// ```nabi
+    /// let m = try! cli::Command::new("t").arg(cli::Arg::positional("file")).parse_from(["a.txt"]);
+    /// assert(m.get("file") == "a.txt");
+    /// ```
+    pub fn positional(name: str) -> Arg { Arg::make(name, Kind::Positional) }
+
+    /// The one-letter form, `-c`.
+    ///
+    /// ```nabi
+    /// let m = try! cli::Command::new("t").arg(cli::Arg::flag("all").short('a')).parse_from(["-a"]);
+    /// assert(m.flag("all"));
+    /// ```
+    pub fn short(self, c: char) -> Arg { self.short = c; self }
+
+    /// The long form, `--s` (default: the name). Panics on a positional.
+    ///
+    /// ```nabi
+    /// let m = try! cli::Command::new("t").arg(cli::Arg::flag("dry").long("dry-run")).parse_from(["--dry-run"]);
+    /// assert(m.flag("dry"));
+    /// ```
+    pub fn long(self, s: str) -> Arg {
+        if self.kind == Kind::Positional { panic(f"`{self.name}` is positional and has no long form; use `Arg::option`"); }
+        self.long = s;
+        self
+    }
+
+    /// No long form: only the short one names it.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("x").short('x').no_long());
+    /// assert((try? c.parse_from(["--x"])) is none);
+    /// ```
+    pub fn no_long(self) -> Arg { self.long = none; self }
+
+    /// The text shown beside it in the help.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("force").help("Overwrite files"));
+    /// assert(c.render_help().contains("Overwrite files"));
+    /// ```
+    pub fn help(self, s: str) -> Arg { self.help = s; self }
+
+    /// The placeholder of its value in usage and help (default: the name
+    /// in capitals, `-` as `_`).
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("out").value_name("FILE"));
+    /// assert(c.render_help().contains("--out <FILE>"));
+    /// ```
+    pub fn value_name(self, s: str) -> Arg { self.value_name = s; self }
+
+    /// The value when it is not given (nor set by `env`). Call again
+    /// for more values of a `multiple` one.
+    ///
+    /// ```nabi
+    /// let m = try! cli::Command::new("t").arg(cli::Arg::option("level").default("3")).parse_from([]);
+    /// assert(m.get("level") == "3" && m.source("level") == cli::Source::Default);
+    /// ```
+    pub fn default(self, v: str) -> Arg {
+        self.defaults = self.defaults.clone();
+        self.defaults.push(v);
+        self
+    }
+
+    /// Read from environment variable `var` when not on the command
+    /// line. A flag takes `1`, `true`, `yes` or `on` as set and `0`,
+    /// `false`, `no`, `off` or empty as not.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("token").env("APP_TOKEN"));
+    /// let m = try! c.parse_with([], {"APP_TOKEN": "s3cret"});
+    /// assert(m.get("token") == "s3cret" && m.source("token") == cli::Source::Env);
+    /// ```
+    pub fn env(self, var: str) -> Arg { self.env = var; self }
+
+    /// Only these values are accepted; the help lists them.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("mode").choices(["fast", "slow"]));
+    /// assert((try? c.parse_from(["--mode", "quick"])) is none);
+    /// ```
+    pub fn choices(self, vs: List<str>) -> Arg { self.choices = vs; self }
+
+    /// It must be given (on the command line, by `env` or `default`).
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::positional("file").required());
+    /// assert((try? c.parse_from([])) is none);
+    /// ```
+    pub fn required(self) -> Arg { self.required = true; self }
+
+    /// An option that may be given more than once, or a positional that
+    /// takes every remaining value. Read with `Matches::values`.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::positional("files").multiple());
+    /// assert((try! c.parse_from(["a", "b"])).values("files") == ["a", "b"]);
+    /// ```
+    pub fn multiple(self) -> Arg { self.multiple = true; self }
+
+    /// Left out of the help and of suggestions; still accepted.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("debug-internals").hidden());
+    /// assert(!c.render_help().contains("debug-internals"));
+    /// ```
+    pub fn hidden(self) -> Arg { self.hidden = true; self }
+
+    /// Also accepted after any subcommand; its value is seen by the
+    /// command and every subcommand.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("quiet").short('q').global()).subcommand(cli::Command::new("run"));
+    /// let m = try! c.parse_from(["run", "-q"]);
+    /// assert(m.flag("quiet"));
+    /// ```
+    pub fn global(self) -> Arg { self.global = true; self }
+
+    /// Another long name that means the same, not shown in the help.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("color").alias("colour"));
+    /// assert((try! c.parse_from(["--colour"])).flag("color"));
+    /// ```
+    pub fn alias(self, s: str) -> Arg {
+        self.aliases = self.aliases.clone();
+        self.aliases.push(s);
+        self
+    }
+
+    /// Another short name that means the same, not shown in the help.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("force").short('f').short_alias('F'));
+    /// assert((try! c.parse_from(["-F"])).flag("force"));
+    /// ```
+    pub fn short_alias(self, c: char) -> Arg {
+        self.short_aliases = self.short_aliases.clone();
+        self.short_aliases.push(c);
+        self
+    }
+
+    /// An error when both it and `other` are given on the command line.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("json").conflicts_with("plain")).arg(cli::Arg::flag("plain"));
+    /// assert((try? c.parse_from(["--json", "--plain"])) is none);
+    /// ```
+    pub fn conflicts_with(self, other: str) -> Arg {
+        self.conflicts = self.conflicts.clone();
+        self.conflicts.push(other);
+        self
+    }
+
+    /// An error when it is given on the command line without `other`.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("key").requires("cert")).arg(cli::Arg::option("cert"));
+    /// assert((try? c.parse_from(["--key", "k.pem"])) is none);
+    /// ```
+    pub fn requires(self, other: str) -> Arg {
+        self.requires = self.requires.clone();
+        self.requires.push(other);
+        self
+    }
+
+    /// Its values must be whole numbers (`Matches::get_int`).
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("port").integer());
+    /// assert((try? c.parse_from(["--port", "80x"])) is none);
+    /// assert((try! (try! c.parse_from(["--port", "-8"])).get_int("port")) == -8);
+    /// ```
+    pub fn integer(self) -> Arg { self.ty = ValueType::Int; self }
+
+    /// Its values must be numbers (`Matches::get_f64`).
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("scale").number());
+    /// assert((try! (try! c.parse_from(["--scale", "2.5"])).get_f64("scale")) == 2.5);
+    /// ```
+    pub fn number(self) -> Arg { self.ty = ValueType::Float; self }
+
+    /// The name it is read back by.
+    ///
+    /// ```nabi
+    /// assert(cli::Arg::flag("x").name() == "x");
+    /// ```
+    pub fn name(self) -> str { self.name }
+
+    /// What it takes from the command line.
+    ///
+    /// ```nabi
+    /// assert(cli::Arg::count("v").kind() == cli::Kind::Count);
+    /// ```
+    pub fn kind(self) -> Kind { self.kind }
+
+    /// The value placeholder without brackets: `FILE`.
+    pub(pkg) fn placeholder(self) -> str {
+        if !self.value_name.is_empty() { return self.value_name; }
+        self.name.to_uppercase().replace("-", "_")
+    }
+
+    /// How it is written in messages: `--out`, `-o`, `<FILE>`.
+    pub(pkg) fn display(self) -> str {
+        if self.kind == Kind::Positional { return f"<{self.placeholder()}>"; }
+        if let l: str = self.long { return f"--{l}"; }
+        if let c: char = self.short { return f"-{c}"; }
+        self.name
+    }
+
+    /// How to write it with a value: `--out <FILE>`, `<FILE>`, `--force`.
+    pub(pkg) fn usage(self) -> str {
+        let d = self.display();
+        if self.kind == Kind::Option { f"{d} <{self.placeholder()}>" } else { d }
+    }
+}

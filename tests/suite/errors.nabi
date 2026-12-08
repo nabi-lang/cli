@@ -1,0 +1,136 @@
+// Every error kind, and that each message says what to write.
+
+use pkg::tests::suite::{eq, err, msg};
+use pkg::{Arg, Command, ErrorKind};
+
+fn app() -> Command {
+    Command::new("tool")
+        .arg(Arg::flag("force").short('f'))
+        .arg(Arg::option("output").short('o').value_name("FILE"))
+        .arg(Arg::option("mode").choices(["fast", "slow", "careful"]))
+        .arg(Arg::option("jobs").short('j').integer())
+        .arg(Arg::option("ratio").number())
+        .arg(Arg::positional("input").required())
+}
+
+#[test]
+fn unknown_long_with_suggestion() {
+    eq(msg(app(), ["--outptu", "x", "in"], ErrorKind::UnknownOption), "unknown option `--outptu`; did you mean `--output`?");
+    eq(msg(app(), ["--hepl"], ErrorKind::UnknownOption), "unknown option `--hepl`; did you mean `--help`?");
+    eq(msg(app(), ["--forc=1"], ErrorKind::UnknownOption), "unknown option `--forc`; did you mean `--force`?");
+}
+
+#[test]
+fn unknown_long_without_suggestion() {
+    eq(msg(app(), ["--zzz"], ErrorKind::UnknownOption), "unknown option `--zzz`; to pass `--zzz` as a value, write `-- --zzz`");
+    let c = Command::new("t");
+    eq(msg(c, ["--zzz"], ErrorKind::UnknownOption), "unknown option `--zzz`");
+}
+
+#[test]
+fn unknown_short() {
+    eq(msg(app(), ["-x"], ErrorKind::UnknownOption), "unknown option `-x`; to pass `-x` as a value, write `-- -x`");
+    eq(msg(app(), ["-fx"], ErrorKind::UnknownOption), "unknown option `-x`; to pass `-x` as a value, write `-- -x`");
+}
+
+#[test]
+fn single_dash_long() {
+    eq(msg(app(), ["-ratio=2"], ErrorKind::UnknownOption), "unknown option `-r` in `-ratio=2`; for the long option write `--ratio=2`");
+    // `-o` takes the rest as its value.
+    eq(msg(app(), ["-output"], ErrorKind::MissingRequired), "missing `<INPUT>`; write it as `tool <INPUT>`");
+    eq(msg(app(), ["-mode"], ErrorKind::UnknownOption), "unknown option `-m` in `-mode`; for the long option write `--mode`");
+}
+
+#[test]
+fn missing_value() {
+    eq(msg(app(), ["in", "--output"], ErrorKind::MissingValue), "`--output` needs a value: write `--output <FILE>`");
+    eq(msg(app(), ["in", "-o"], ErrorKind::MissingValue), "`-o` needs a value: write `-o <FILE>`");
+    eq(msg(app(), ["-o", "--force", "in"], ErrorKind::MissingValue), "`-o` needs a value: write `-o <FILE>`");
+}
+
+#[test]
+fn value_given_to_flag() {
+    eq(msg(app(), ["--force=yes", "in"], ErrorKind::UnexpectedValue), "`--force` takes no value: write `--force`, not `--force=yes`");
+}
+
+#[test]
+fn missing_required() {
+    eq(msg(app(), [], ErrorKind::MissingRequired), "missing `<INPUT>`; write it as `tool <INPUT>`");
+    let c = Command::new("cp").arg(Arg::positional("src").required()).arg(Arg::positional("dst").required());
+    eq(msg(c, ["a"], ErrorKind::MissingRequired), "missing `<DST>`; write it as `cp <SRC> <DST>`");
+    let o = Command::new("t").arg(Arg::option("name").required().env("T_NAME"));
+    eq(msg(o, [], ErrorKind::MissingRequired), "missing `--name <NAME>`; write it as `t --name <NAME>`, or set `T_NAME`");
+}
+
+#[test]
+fn extra_arguments() {
+    eq(msg(app(), ["a", "b"], ErrorKind::UnexpectedArgument), "unexpected argument `b`: `tool` takes at most 1; remove it, or quote it if it belongs to the one before");
+    eq(msg(Command::new("t"), ["x"], ErrorKind::UnexpectedArgument), "unexpected argument `x`: `t` takes no arguments; remove it, or quote it if it belongs to the one before");
+}
+
+#[test]
+fn invalid_choice() {
+    eq(msg(app(), ["in", "--mode", "slwo"], ErrorKind::InvalidChoice), "`--mode` takes one of `fast`, `slow`, `careful`, not `slwo`; did you mean `slow`?");
+    eq(msg(app(), ["in", "--mode=x"], ErrorKind::InvalidChoice), "`--mode` takes one of `fast`, `slow`, `careful`, not `x`");
+}
+
+#[test]
+fn invalid_typed_value() {
+    eq(msg(app(), ["in", "-j", "four"], ErrorKind::InvalidValue), "`--jobs <JOBS>` takes a whole number, such as `8`, not `four`");
+    eq(msg(app(), ["in", "-j", "1.5"], ErrorKind::InvalidValue), "`--jobs <JOBS>` takes a whole number, such as `8`, not `1.5`");
+    eq(msg(app(), ["in", "--ratio", "half"], ErrorKind::InvalidValue), "`--ratio <RATIO>` takes a number, such as `0.5`, not `half`");
+}
+
+fn env_err(c: Command, vars: Dict<str, str>) -> pkg::CliError {
+    try c.parse_with([], vars) catch e { return e; };
+    panic("parsed, but an error was expected")
+}
+
+#[test]
+fn invalid_env_values() {
+    let c = Command::new("t").arg(Arg::flag("color").env("T_COLOR")).arg(Arg::option("n").integer().env("T_N"));
+    eq(env_err(c, {"T_COLOR": "maybe"}).message(), "`T_COLOR` sets `--color` and takes 1, 0, true, false, yes, no, on or off, not `maybe`");
+    eq(env_err(c, {"T_N": "x"}).message(), "`--n <N>` takes a whole number, such as `8`, not `x` (from `T_N`)");
+}
+
+#[test]
+fn repeated_single_value() {
+    eq(msg(app(), ["in", "-o", "a", "--output", "b"], ErrorKind::Repeated), "`--output` takes one value but was given twice; keep one");
+}
+
+#[test]
+fn conflicts_and_requires() {
+    let c = Command::new("t")
+        .arg(Arg::flag("json").conflicts_with("plain"))
+        .arg(Arg::flag("plain").short('p'))
+        .arg(Arg::option("key").requires("cert"))
+        .arg(Arg::option("cert").value_name("PEM"));
+    eq(msg(c, ["--json", "-p"], ErrorKind::Conflict), "`--json` cannot be used with `--plain`; leave one out");
+    eq(msg(c, ["--key", "k"], ErrorKind::MissingRequires), "`--key` needs `--cert`: add `--cert <PEM>`");
+}
+
+#[test]
+fn errors_carry_usage_and_hint() {
+    let e = err(app(), ["--zzz"]);
+    eq(f"{e}", "error: unknown option `--zzz`; to pass `--zzz` as a value, write `-- --zzz`\n\nUsage: tool [OPTIONS] <INPUT>\n\nFor more information, try `tool --help`.\n");
+    assert(e.exit_code() == 2);
+}
+
+#[test]
+fn help_and_version_are_not_failures() {
+    let c = app().version("1.0.0");
+    for a in ["-h", "--help"] {
+        let e = err(c, [a]);
+        assert(e.kind() == ErrorKind::Help && e.exit_code() == 0);
+        eq(f"{e}", c.render_help());
+    }
+    for a in ["-V", "--version"] {
+        let e = err(c, [a]);
+        assert(e.kind() == ErrorKind::Version && e.exit_code() == 0);
+        eq(e.message(), "tool 1.0.0\n");
+    }
+    // Help wins over a missing required argument after it.
+    assert(err(c, ["--help"]).kind() == ErrorKind::Help);
+    // No version without `version`.
+    assert(err(app(), ["-V"]).kind() == ErrorKind::UnknownOption);
+}

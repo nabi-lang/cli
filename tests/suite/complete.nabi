@@ -1,0 +1,58 @@
+// Completion scripts: every level's options and subcommands appear.
+
+use pkg::{Arg, Command, Shell};
+
+fn app() -> Command {
+    Command::new("tool")
+        .arg(Arg::flag("verbose").short('v').help("Talk more").global())
+        .arg(Arg::option("color").choices(["auto", "never"]))
+        .arg(Arg::flag("secret").hidden())
+        .subcommand(Command::new("build").about("Compile it").alias("b").arg(Arg::option("jobs").short('j')))
+        .subcommand(Command::new("debug").hidden())
+}
+
+#[test]
+fn shell_names() {
+    for n in Shell::names() { assert(Shell::from_name(n) is Shell); }
+    assert(Shell::from_name("PWSH") == Shell::PowerShell);
+}
+
+#[test]
+fn bash() {
+    let s = app().completions(Shell::Bash);
+    assert(s.contains("complete -o default -F _tool tool\n"));
+    assert(s.contains("'tool b') path='tool build' ;;"));
+    assert(s.contains("--color) COMPREPLY=($(compgen -W 'auto never' -- \"$cur\")); return ;;"));
+    assert(s.contains("COMPREPLY=($(compgen -W '--jobs -j --verbose -v --help' -- \"$cur\"))"));
+    assert(!s.contains("secret") && !s.contains("debug"));
+}
+
+#[test]
+fn zsh() {
+    let s = app().completions(Shell::Zsh);
+    assert(s.starts_with("#compdef tool\n"));
+    assert(s.contains("'--color[]:COLOR:(auto never)'") && s.contains("'build:Compile it'"));
+    assert(s.contains("build|b) _tool_build ;;") && s.contains("_tool_build() {"));
+}
+
+#[test]
+fn fish() {
+    let s = app().completions(Shell::Fish);
+    assert(s.contains("complete -c tool -n 'not __fish_seen_subcommand_from build' -s v -l verbose -d 'Talk more'\n"));
+    assert(s.contains("complete -c tool -n '__fish_seen_subcommand_from build' -s j -l jobs -r\n"));
+    assert(s.contains("-f -a build -d 'Compile it'"));
+}
+
+#[test]
+fn powershell() {
+    let s = app().completions(Shell::PowerShell);
+    assert(s.starts_with("Register-ArgumentCompleter -Native -CommandName 'tool'"));
+    assert(s.contains("'tool build' = 'build'") == false);
+    assert(s.contains("'tool b' = 'build'") && s.contains("'tool build' { @('--jobs', '-j', '--verbose', '-v', '--help') }"));
+}
+
+#[test]
+fn quotes_are_escaped() {
+    let c = Command::new("t").arg(Arg::flag("x").help("it's"));
+    assert(c.completions(Shell::Fish).contains("-d 'it'\\''s'"));
+}

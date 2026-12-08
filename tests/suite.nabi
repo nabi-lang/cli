@@ -1,0 +1,32 @@
+//! Tests: option syntax, values and sources, subcommands and globals,
+//! error messages, help layout, completion scripts.
+
+mod complete;
+mod errors;
+mod help;
+mod parse;
+mod subcommands;
+
+use pkg::{CliError, Command, ErrorKind, Matches};
+
+/// `args` parsed by `c`; a parse error fails the test.
+pub fn ok(c: Command, args: List<str>) -> Matches {
+    try c.parse_from(args) catch e { panic(f"{args:?}: {e}"); }
+}
+
+/// The error `c` gives for `args`; a successful parse fails the test.
+pub fn err(c: Command, args: List<str>) -> CliError {
+    try c.parse_from(args) catch e { return e; };
+    panic(f"{args:?}: parsed, but an error was expected")
+}
+
+/// The message of the error `c` gives for `args`, checked to be of `kind`.
+pub fn msg(c: Command, args: List<str>, kind: ErrorKind) -> str {
+    let e = err(c, args);
+    if e.kind() != kind { panic(f"{args:?}: {e.kind():?}, expected {kind:?}: {e.message()}"); }
+    e.message()
+}
+
+pub fn eq(got: str, want: str) {
+    if got != want { panic(f"got:\n{got}\nwant:\n{want}"); }
+}

@@ -1,0 +1,190 @@
+use pkg::tests::suite::{eq, ok};
+use pkg::{Arg, Command, Source};
+
+fn app() -> Command {
+    Command::new("t")
+        .arg(Arg::flag("all").short('a'))
+        .arg(Arg::flag("brief").short('b'))
+        .arg(Arg::count("verbose").short('v'))
+        .arg(Arg::option("output").short('o'))
+        .arg(Arg::option("tag").short('t').multiple())
+        .arg(Arg::positional("src"))
+        .arg(Arg::positional("rest").multiple())
+}
+
+#[test]
+fn nothing_given() {
+    let m = ok(app(), []);
+    assert(!m.flag("all") && m.count("verbose") == 0 && m.get("output") is none);
+    assert(m.values("tag").is_empty() && m.get("src") is none && !m.is_present("src"));
+    assert(m.source("output") is none && m.subcommand() is none);
+}
+
+#[test]
+fn long_forms() {
+    let m = ok(app(), ["--all", "--output", "o.txt", "--tag=x", "--tag", "y"]);
+    assert(m.flag("all") && !m.flag("brief"));
+    eq(m.get("output") ?? "", "o.txt");
+    assert(m.values("tag") == ["x", "y"]);
+    assert(m.source("output") == Source::CommandLine);
+}
+
+#[test]
+fn equals_keeps_the_rest() {
+    let m = ok(app(), ["--output=a=b"]);
+    eq(m.get("output") ?? "", "a=b");
+    eq(ok(app(), ["--output="]).get("output") ?? "x", "");
+}
+
+#[test]
+fn short_clusters() {
+    let m = ok(app(), ["-abvv", "-oout.txt", "-t", "x", "-vt=y"]);
+    assert(m.flag("all") && m.flag("brief") && m.count("verbose") == 3);
+    eq(m.get("output") ?? "", "out.txt");
+    assert(m.values("tag") == ["x", "y"]);
+    // A value right after a cluster of flags.
+    let n = ok(app(), ["-ao", "f"]);
+    assert(n.flag("all"));
+    eq(n.get("output") ?? "", "f");
+}
+
+#[test]
+fn positionals_in_order() {
+    let m = ok(app(), ["a", "b", "c", "-a", "d"]);
+    eq(m.get("src") ?? "", "a");
+    assert(m.values("rest") == ["b", "c", "d"] && m.flag("all"));
+    eq(m.get("rest") ?? "", "d");
+}
+
+#[test]
+fn double_dash_ends_options() {
+    let m = ok(app(), ["--", "-a", "--output"]);
+    eq(m.get("src") ?? "", "-a");
+    assert(m.values("rest") == ["--output"] && !m.flag("all"));
+}
+
+#[test]
+fn dash_is_a_value() {
+    let m = ok(app(), ["-", "-o", "-"]);
+    eq(m.get("src") ?? "", "-");
+    eq(m.get("output") ?? "", "-");
+}
+
+#[test]
+fn negative_numbers_are_values() {
+    let m = ok(app(), ["-5", "-o", "-2.5", "-1e3"]);
+    eq(m.get("src") ?? "", "-5");
+    eq(m.get("output") ?? "", "-2.5");
+    assert(m.values("rest") == ["-1e3"]);
+}
+
+#[test]
+fn digit_short_wins_over_negative_numbers() {
+    let c = Command::new("t").arg(Arg::flag("one").short('1')).arg(Arg::positional("n"));
+    let m = ok(c, ["-1"]);
+    assert(m.flag("one") && m.get("n") is none);
+}
+
+#[test]
+fn repeated_flag_counts_once() {
+    let m = ok(app(), ["--all", "-a"]);
+    assert(m.flag("all") && m.count("all") == 1);
+}
+
+#[test]
+fn long_name_and_aliases() {
+    let c = Command::new("t")
+        .arg(Arg::flag("dry").long("dry-run").alias("simulate").short('n').short_alias('s'))
+        .arg(Arg::flag("quiet").short('q').no_long());
+    assert(ok(c, ["--dry-run"]).flag("dry") && ok(c, ["--simulate"]).flag("dry"));
+    assert(ok(c, ["-n"]).flag("dry") && ok(c, ["-s"]).flag("dry"));
+    assert(ok(c, ["-q"]).flag("quiet"));
+}
+
+#[test]
+fn defaults() {
+    let c = Command::new("t")
+        .arg(Arg::option("level").default("3"))
+        .arg(Arg::option("tag").multiple().default("a").default("b"));
+    let m = ok(c, []);
+    eq(m.get("level") ?? "", "3");
+    assert(m.values("tag") == ["a", "b"] && m.source("tag") == Source::Default);
+    let n = ok(c, ["--level", "9", "--tag", "z"]);
+    eq(n.get("level") ?? "", "9");
+    assert(n.values("tag") == ["z"] && n.source("level") == Source::CommandLine);
+}
+
+#[test]
+fn environment() {
+    let c = Command::new("t")
+        .arg(Arg::option("token").env("T_TOKEN").default("none"))
+        .arg(Arg::flag("color").env("T_COLOR"))
+        .arg(Arg::count("debug").env("T_DEBUG"));
+    let m = try! c.parse_with([], {"T_TOKEN": "abc", "T_COLOR": "On", "T_DEBUG": "1"});
+    eq(m.get("token") ?? "", "abc");
+    assert(m.source("token") == Source::Env && m.flag("color") && m.count("debug") == 1);
+    let off = try! c.parse_with([], {"T_COLOR": "false", "T_DEBUG": ""});
+    assert(!off.flag("color") && off.count("debug") == 0 && off.source("color") is none);
+    eq(off.get("token") ?? "", "none");
+    // The command line wins.
+    let cl = try! c.parse_with(["--token", "x"], {"T_TOKEN": "abc"});
+    eq(cl.get("token") ?? "", "x");
+}
+
+#[test]
+fn required_satisfied_by_env_or_default() {
+    let c = Command::new("t").arg(Arg::option("key").required().env("T_KEY")).arg(Arg::positional("p").required().default("."));
+    let m = try! c.parse_with([], {"T_KEY": "k"});
+    eq(m.get("key") ?? "", "k");
+    eq(m.get("p") ?? "", ".");
+}
+
+#[test]
+fn choices_accept_listed() {
+    let c = Command::new("t").arg(Arg::option("mode").choices(["fast", "slow"]));
+    eq(ok(c, ["--mode", "slow"]).get("mode") ?? "", "slow");
+}
+
+#[test]
+fn typed_values() {
+    let c = Command::new("t").arg(Arg::option("n").integer()).arg(Arg::option("x").number()).arg(Arg::option("s"));
+    let m = ok(c, ["--n", "+42", "--x", "-1.5e2", "--s", "7"]);
+    assert((try! m.get_int("n")) == 42 && (try! m.get_f64("x")) == -150.0);
+    assert((try! m.get_int("s")) == 7 && (try! m.get_f64("s")) == 7.0);
+    assert((try! ok(c, []).get_int("n")) is none);
+    let bad = ok(c, ["--s", "seven"]);
+    try bad.get_int("s") catch e { eq(e.message(), "`--s <S>` takes a whole number, such as `8`, not `seven`"); };
+    try bad.get_f64("s") catch e { eq(e.message(), "`--s <S>` takes a number, such as `0.5`, not `seven`"); };
+}
+
+#[test]
+fn requires_and_conflicts_pass() {
+    let c = Command::new("t")
+        .arg(Arg::option("key").requires("cert"))
+        .arg(Arg::option("cert").default("c.pem"))
+        .arg(Arg::flag("json").conflicts_with("plain"))
+        .arg(Arg::flag("plain").default("x"));
+    let m = ok(c, ["--key", "k", "--json"]);
+    eq(m.get("cert") ?? "", "c.pem");
+    assert(m.flag("json"));
+}
+
+#[test]
+fn hidden_still_parses() {
+    let c = Command::new("t").arg(Arg::flag("secret").hidden());
+    assert(ok(c, ["--secret"]).flag("secret"));
+}
+
+#[test]
+fn user_help_flag_replaces_builtin() {
+    let c = Command::new("t").arg(Arg::flag("host").short('h'));
+    assert(ok(c, ["-h"]).flag("host"));
+    try c.parse_from(["--help"]) catch e { assert(e.kind() == pkg::ErrorKind::Help); };
+}
+
+#[test]
+fn unicode_values() {
+    let m = ok(app(), ["-o", "결과.txt", "파일"]);
+    eq(m.get("output") ?? "", "결과.txt");
+    eq(m.get("src") ?? "", "파일");
+}

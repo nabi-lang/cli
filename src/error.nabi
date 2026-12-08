@@ -1,0 +1,142 @@
+//! `CliError`: a command line that does not fit, or a request for help
+//! or the version, which stop a parse the same way.
+
+use std::process;
+
+/// What stopped the parse.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorKind {
+    /// `--help`, `-h` or `help`: `CliError::text` is the help.
+    Help,
+    /// `--version` or `-V`: `CliError::text` is the version line.
+    Version,
+    /// An option the command does not have.
+    UnknownOption,
+    /// A subcommand the command does not have.
+    UnknownCommand,
+    /// An option given without its value.
+    MissingValue,
+    /// A value given to a flag (`--force=yes`).
+    UnexpectedValue,
+    /// A required argument that was not given.
+    MissingRequired,
+    /// A command that needs a subcommand got none.
+    MissingCommand,
+    /// More positional values than the command takes.
+    UnexpectedArgument,
+    /// A value outside `Arg::choices`.
+    InvalidChoice,
+    /// A value that is not of the argument's type (`Arg::integer`).
+    InvalidValue,
+    /// An option given twice that takes one value.
+    Repeated,
+    /// Two arguments that `Arg::conflicts_with` keeps apart.
+    Conflict,
+    /// An argument given without one it `Arg::requires`.
+    MissingRequires,
+}
+
+/// Why a parse stopped. `Help` and `Version` are not failures: their
+/// text goes to standard output and the exit code is 0. Every other
+/// kind says what was wrong and what to write instead.
+///
+/// ```nabi
+/// let c = cli::Command::new("tool").arg(cli::Arg::option("output"));
+/// try c.parse_from(["--outptu", "x"]) catch e {
+///     assert(e.kind() == cli::ErrorKind::UnknownOption);
+///     assert(e.message() == "unknown option `--outptu`; did you mean `--output`?");
+///     assert(e.exit_code() == 2);
+/// };
+/// ```
+#[derive(Clone)]
+pub struct CliError {
+    pub(pkg) kind: ErrorKind;
+    pub(pkg) msg: str;
+    /// The usage line of the command it happened in.
+    pub(pkg) usage: str = "";
+    /// The command path for the `--help` hint: `tool build`.
+    pub(pkg) path: str = "";
+    /// The help or version text.
+    pub(pkg) text: str = "";
+}
+
+impl CliError {
+    pub(pkg) fn new(kind: ErrorKind, msg: str) -> CliError { CliError { kind: kind, msg: msg } }
+
+    /// What stopped the parse.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").version("1.0");
+    /// try c.parse_from(["-V"]) catch e { assert(e.kind() == cli::ErrorKind::Version); };
+    /// ```
+    pub fn kind(self) -> ErrorKind { self.kind }
+
+    /// The one-line message, without the usage around it; the help or
+    /// version text for `Help` / `Version`.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::positional("file").required());
+    /// try c.parse_from([]) catch e { assert(e.message() == "missing `<FILE>`; write it as `t <FILE>`"); };
+    /// ```
+    pub fn message(self) -> str {
+        if self.kind == ErrorKind::Help || self.kind == ErrorKind::Version { self.text } else { self.msg }
+    }
+
+    /// 0 for `Help` and `Version`, 2 (a usage error) for the others.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t");
+    /// try c.parse_from(["--help"]) catch e { assert(e.exit_code() == 0); };
+    /// ```
+    pub fn exit_code(self) -> i32 {
+        if self.kind == ErrorKind::Help || self.kind == ErrorKind::Version { 0 } else { 2 }
+    }
+
+    /// Write it where it belongs: help and version to standard output,
+    /// errors to standard error.
+    ///
+    /// ```nabi norun
+    /// let c = cli::Command::new("t");
+    /// try c.parse_from(["--nope"]) catch e { e.print(); };
+    /// ```
+    pub fn print(self) {
+        if self.exit_code() == 0 { print(f"{self}"); } else { eprint(f"{self}"); }
+    }
+
+    /// `print`, then end the process with `exit_code`.
+    ///
+    /// ```nabi norun
+    /// let c = cli::Command::new("t");
+    /// let m = try c.parse_from(["--nope"]) catch e { e.exit() };
+    /// ```
+    pub fn exit(self) -> ! {
+        self.print();
+        process::exit(self.exit_code())
+    }
+
+    pub(pkg) fn within(self, usage: str, path: str) -> CliError {
+        if self.usage.is_empty() {
+            self.usage = usage;
+            self.path = path;
+        }
+        self
+    }
+}
+
+impl Display for CliError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        if self.exit_code() == 0 {
+            try f.write_str(self.text);
+            return;
+        }
+        try f.write_str(f"error: {self.msg}\n");
+        if !self.usage.is_empty() { try f.write_str(f"\nUsage: {self.usage}\n"); }
+        if !self.path.is_empty() { try f.write_str(f"\nFor more information, try `{self.path} --help`.\n"); }
+    }
+}
+
+impl Debug for CliError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str(f"CliError({self.kind:?}, {self.message()})") }
+}
+
+impl Error for CliError {}

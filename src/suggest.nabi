@@ -1,0 +1,55 @@
+//! Did-you-mean: the candidate closest to a mistyped name.
+
+/// Edit distance between `a` and `b` in chars, an adjacent swap
+/// counting as one edit (optimal string alignment).
+pub fn distance(a: str, b: str) -> usize {
+    let x: List<char> = a.chars().to_list();
+    let y: List<char> = b.chars().to_list();
+    let n = x.len();
+    let m = y.len();
+    let w = m + 1;
+    let d: List<usize> = List::filled((n + 1) * w, 0usize);
+    for i in 0..n + 1 { d[i * w] = i; }
+    for j in 0..m + 1 { d[j] = j; }
+    for i in 1..n + 1 {
+        for j in 1..m + 1 {
+            let cost = if x[i - 1] == y[j - 1] { 0usize } else { 1usize };
+            let best = d[(i - 1) * w + j] + 1;
+            let ins = d[i * w + j - 1] + 1;
+            if ins < best { best = ins; }
+            let sub = d[(i - 1) * w + j - 1] + cost;
+            if sub < best { best = sub; }
+            if i > 1 && j > 1 && x[i - 1] == y[j - 2] && x[i - 2] == y[j - 1] {
+                let tr = d[(i - 2) * w + j - 2] + 1;
+                if tr < best { best = tr; }
+            }
+            d[i * w + j] = best;
+        }
+    }
+    d[n * w + m]
+}
+
+/// The candidate closest to `typed`, when one is close enough to be a
+/// likely typo; the first on a tie.
+pub fn closest(typed: str, candidates: List<str>) -> str | none {
+    let n = typed.char_count();
+    let most = (n + 2) / 4;
+    if most < 1 { most = 1; }
+    if most > 3 { most = 3; }
+    let best: str | none = none;
+    let best_d = most + 1;
+    for c in candidates {
+        if c == typed { continue; }
+        let d = distance(typed, c);
+        if d < best_d {
+            best = c;
+            best_d = d;
+        }
+    }
+    if best is none && n >= 3 {
+        for c in candidates {
+            if c.starts_with(typed) { return c; }
+        }
+    }
+    best
+}

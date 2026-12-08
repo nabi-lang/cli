@@ -1,0 +1,264 @@
+//! `Command`: a program or subcommand, its arguments and subcommands.
+
+use pkg::arg::Arg;
+use pkg::error::CliError;
+use pkg::help;
+use pkg::matches::Matches;
+use pkg::parse;
+use std::env;
+
+/// A command line interface: name, arguments, subcommands. Builder
+/// methods return the changed copy, so a command can be shared and
+/// extended.
+///
+/// ```nabi
+/// let c = cli::Command::new("greet")
+///     .about("Say hello")
+///     .version("1.2.0")
+///     .arg(cli::Arg::flag("loud").short('l').help("Shout"))
+///     .arg(cli::Arg::positional("name").required().help("Who to greet"));
+/// let m = try! c.parse_from(["-l", "Ann"]);
+/// let hi = f"hello, {m.get("name") ?? ""}";
+/// assert((if m.flag("loud") { hi.to_uppercase() } else { hi }) == "HELLO, ANN");
+/// ```
+#[derive(Clone, Debug)]
+pub struct Command {
+    pub(pkg) name: str;
+    pub(pkg) about: str = "";
+    pub(pkg) version: str = "";
+    pub(pkg) after: str = "";
+    pub(pkg) args: List<Arg>;
+    pub(pkg) subs: List<Command>;
+    pub(pkg) aliases: List<str>;
+    pub(pkg) hidden: bool = false;
+    pub(pkg) sub_required: bool = false;
+    pub(pkg) width: usize | none = none;
+}
+
+impl Command {
+    /// A command called `name`, the program's name in usage and help.
+    ///
+    /// ```nabi
+    /// assert(cli::Command::new("tool").name() == "tool");
+    /// ```
+    pub fn new(name: str) -> Command {
+        Command { name: name, args: List::new(), subs: List::new(), aliases: List::new() }
+    }
+
+    /// One line on what it does: the help's first line, and its entry
+    /// in its parent's command list.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").about("Tidy files");
+    /// assert(c.render_help().starts_with("Tidy files\n"));
+    /// ```
+    pub fn about(self, s: str) -> Command { self.about = s; self }
+
+    /// Its version: adds `-V` / `--version`, which print `name version`.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").version("0.3.1");
+    /// try c.parse_from(["--version"]) catch e { assert(e.message() == "t 0.3.1\n"); };
+    /// ```
+    pub fn version(self, s: str) -> Command { self.version = s; self }
+
+    /// Text after the help's lists, such as examples.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").after_help("Examples:\n  t a.txt");
+    /// assert(c.render_help().ends_with("Examples:\n  t a.txt\n"));
+    /// ```
+    pub fn after_help(self, s: str) -> Command { self.after = s; self }
+
+    /// Add an argument. Panics when its name, long or short form is
+    /// already taken in the command.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("all"));
+    /// assert(c.get_args().len() == 1);
+    /// ```
+    pub fn arg(self, a: Arg) -> Command {
+        for b in self.args { check_clash(self.name, a, b); }
+        self.args = self.args.clone();
+        self.args.push(a);
+        self
+    }
+
+    /// Add each of `args`, as `arg`.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").args([cli::Arg::flag("a"), cli::Arg::flag("b")]);
+    /// assert(c.get_args().len() == 2);
+    /// ```
+    pub fn args(self, args: List<Arg>) -> Command {
+        let c = self;
+        for a in args { c = c.arg(a); }
+        c
+    }
+
+    /// Add a subcommand. Panics when the name is taken.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("git").subcommand(cli::Command::new("init").about("Make a repository"));
+    /// assert((try! c.parse_from(["init"])).subcommand_name() == "init");
+    /// ```
+    pub fn subcommand(self, sub: Command) -> Command {
+        for s in self.subs {
+            if s.name == sub.name || s.aliases.contains(sub.name) {
+                panic(f"`{self.name}` already has a subcommand `{sub.name}`");
+            }
+        }
+        self.subs = self.subs.clone();
+        self.subs.push(sub);
+        self
+    }
+
+    /// Another name for it as a subcommand, not shown in the help.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").subcommand(cli::Command::new("remove").alias("rm"));
+    /// assert((try! c.parse_from(["rm"])).subcommand_name() == "remove");
+    /// ```
+    pub fn alias(self, s: str) -> Command {
+        self.aliases = self.aliases.clone();
+        self.aliases.push(s);
+        self
+    }
+
+    /// Left out of its parent's help and suggestions; still accepted.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").subcommand(cli::Command::new("debug").hidden());
+    /// assert(!c.render_help().contains("debug"));
+    /// ```
+    pub fn hidden(self) -> Command { self.hidden = true; self }
+
+    /// A subcommand must be given.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").subcommand(cli::Command::new("run")).subcommand_required();
+    /// assert((try? c.parse_from([])) is none);
+    /// ```
+    pub fn subcommand_required(self) -> Command { self.sub_required = true; self }
+
+    /// Wrap the help at `cols` columns instead of the terminal's width
+    /// (at most 100; 80 when output is not a terminal). Subcommands
+    /// without their own width take it.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").about("one two three four").width(10);
+    /// assert(c.render_help().starts_with("one two\nthree four\n"));
+    /// ```
+    pub fn width(self, cols: usize) -> Command { self.width = cols; self }
+
+    /// Its name.
+    ///
+    /// ```nabi
+    /// assert(cli::Command::new("t").name() == "t");
+    /// ```
+    pub fn name(self) -> str { self.name }
+
+    /// Its arguments, in the order they were added.
+    ///
+    /// ```nabi
+    /// assert(cli::Command::new("t").get_args().is_empty());
+    /// ```
+    pub fn get_args(self) -> List<Arg> { self.args }
+
+    /// Its subcommands, in the order they were added.
+    ///
+    /// ```nabi
+    /// assert(cli::Command::new("t").subcommand(cli::Command::new("x")).get_subcommands().len() == 1);
+    /// ```
+    pub fn get_subcommands(self) -> List<Command> { self.subs }
+
+    /// Parse the process's arguments (`std::env::args()` after the
+    /// program name). On `--help` or `--version` it prints them and
+    /// exits with 0; on an error it prints what was wrong and the usage
+    /// to standard error and exits with 2.
+    ///
+    /// ```nabi norun
+    /// let m = cli::Command::new("tool").arg(cli::Arg::flag("verbose").short('v')).parse();
+    /// if m.flag("verbose") { eprintln("verbose"); }
+    /// ```
+    pub fn parse(self) -> Matches {
+        try self.try_parse() catch e { e.exit() }
+    }
+
+    /// Parse the process's arguments, throwing instead of exiting.
+    ///
+    /// ```nabi norun
+    /// let m = try! cli::Command::new("tool").try_parse();
+    /// ```
+    pub fn try_parse(self) throws (CliError) -> Matches {
+        let all = env::args();
+        let rest: List<str> = List::new();
+        for i in 1..all.len() { rest.push(all[i]); }
+        try self.parse_from(rest)
+    }
+
+    /// Parse `args`, which do not include the program name. Fallbacks
+    /// named by `Arg::env` come from the process environment.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("n").short('n'));
+    /// assert((try! c.parse_from(["-n5"])).get("n") == "5");
+    /// ```
+    pub fn parse_from(self, args: List<str>) throws (CliError) -> Matches {
+        try parse::run(self, args, none)
+    }
+
+    /// `parse_from` with the environment fallbacks taken from `vars`
+    /// instead of the process environment: for tests.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("color").env("T_COLOR"));
+    /// assert((try! c.parse_with([], {"T_COLOR": "yes"})).flag("color"));
+    /// ```
+    pub fn parse_with(self, args: List<str>, vars: Dict<str, str>) throws (CliError) -> Matches {
+        try parse::run(self, args, vars)
+    }
+
+    /// The help `--help` prints.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("all").short('a').help("Show all"));
+    /// assert(c.render_help().contains("  -a, --all   Show all\n"));
+    /// ```
+    pub fn render_help(self) -> str { help::help(self, self.name, List::new()) }
+
+    /// The usage line, without `Usage: `.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("cp").arg(cli::Arg::positional("src").required()).arg(cli::Arg::positional("dst").required());
+    /// assert(c.render_usage() == "cp [OPTIONS] <SRC> <DST>");
+    /// ```
+    pub fn render_usage(self) -> str { help::usage(self, self.name, List::new()) }
+
+    /// The line `--version` prints: `name version`.
+    ///
+    /// ```nabi
+    /// assert(cli::Command::new("t").version("2.0").render_version() == "t 2.0\n");
+    /// ```
+    pub fn render_version(self) -> str { f"{self.name} {self.version}\n" }
+
+    /// The subcommand called `name` (or aliased so).
+    pub(pkg) fn find_sub(self, name: str) -> Command | none {
+        for s in self.subs {
+            if s.name == name || s.aliases.contains(name) { return s; }
+        }
+        none
+    }
+}
+
+/// Panic when `a` and `b` share a name, long or short form.
+pub(pkg) fn check_clash(cmd: str, a: Arg, b: Arg) {
+    if a.name == b.name { panic(f"`{cmd}` already has an argument `{a.name}`"); }
+    let al: str | none = a.long;
+    if let l: str = al {
+        if b.long == l || b.aliases.contains(l) { panic(f"`{cmd}`: `--{l}` of `{a.name}` is taken by `{b.name}`"); }
+    }
+    if let c: char = a.short {
+        if b.short == c || b.short_aliases.contains(c) { panic(f"`{cmd}`: `-{c}` of `{a.name}` is taken by `{b.name}`"); }
+    }
+}

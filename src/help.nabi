@@ -1,0 +1,249 @@
+//! Usage lines and help text.
+
+use pkg::arg::{Arg, Kind};
+use pkg::command::Command;
+use std::terminal;
+
+/// The widest a help is wrapped to, however wide the terminal.
+const MAX_WIDTH: usize = 100;
+/// The widest left column before help moves to the next line.
+const MAX_LEFT: usize = 30;
+
+/// The columns to wrap at.
+fn width_of(cmd: Command) -> usize {
+    if let w: usize = cmd.width { return w; }
+    match terminal::size() {
+        s: terminal::Size => {
+            let c = s.cols as usize;
+            if c == 0 { 80 } else if c > MAX_WIDTH { MAX_WIDTH } else { c }
+        },
+        none => 80,
+    }
+}
+
+/// Arguments the command takes: its own, then inherited globals.
+fn all_args(cmd: Command, inherited: List<Arg>) -> List<Arg> {
+    let out = cmd.args.clone();
+    for g in inherited {
+        if !out.iter().any(|a| a.name == g.name) { out.push(g); }
+    }
+    out
+}
+
+fn has_long(args: List<Arg>, l: str) -> bool { args.iter().any(|a| a.long == l || a.aliases.contains(l)) }
+fn has_short(args: List<Arg>, c: char) -> bool { args.iter().any(|a| a.short == c || a.short_aliases.contains(c)) }
+
+/// The usage line of `cmd` at `path`, without `Usage: `.
+pub(pkg) fn usage(cmd: Command, path: str, inherited: List<Arg>) -> str {
+    let args = all_args(cmd, inherited);
+    let out = StrBuf::new();
+    out.push_str(path);
+    // [OPTIONS] for the optional ones, the help flag included.
+    out.push_str(" [OPTIONS]");
+    for a in args {
+        if a.kind != Kind::Option || !a.required || a.hidden { continue; }
+        out.push_str(f" {a.usage()}");
+    }
+    for a in args {
+        if a.kind != Kind::Positional || a.hidden { continue; }
+        let p = if a.required { f"<{a.placeholder()}>" } else { f"[{a.placeholder()}]" };
+        out.push(' ');
+        out.push_str(p);
+        if a.multiple { out.push_str("..."); }
+    }
+    if !cmd.subs.is_empty() {
+        out.push_str(if cmd.sub_required { " <COMMAND>" } else { " [COMMAND]" });
+    }
+    out.to_str()
+}
+
+/// The left column of an option's row: `-o, --output <FILE>`.
+fn option_left(a: Arg) -> str {
+    let out = StrBuf::new();
+    match a.short {
+        c: char => {
+            out.push('-');
+            out.push(c);
+            if a.long is str { out.push_str(", "); }
+        },
+        none => out.push_str("    "),
+    }
+    if let l: str = a.long {
+        out.push_str("--");
+        out.push_str(l);
+    }
+    if a.kind == Kind::Option {
+        out.push_str(f" <{a.placeholder()}>");
+        if a.multiple { out.push_str("..."); }
+    }
+    if a.kind == Kind::Count { out.push_str("..."); }
+    out.to_str()
+}
+
+/// `a`'s help with its default, environment variable and choices.
+fn arg_help(a: Arg) -> str {
+    let out = StrBuf::new();
+    out.push_str(a.help);
+    let add = |s: str| {
+        if out.len() > 0 { out.push(' '); }
+        out.push_str(s);
+    };
+    if !a.choices.is_empty() { add(f"[possible values: {a.choices.join(", ")}]"); }
+    if !a.defaults.is_empty() { add(f"[default: {a.defaults.join(", ")}]"); }
+    if let e: str = a.env { add(f"[env: {e}]"); }
+    out.to_str()
+}
+
+/// The help `--help` prints for `cmd` at `path`.
+pub(pkg) fn help(cmd: Command, path: str, inherited: List<Arg>) -> str {
+    let w = width_of(cmd);
+    let args = all_args(cmd, inherited);
+    let out = StrBuf::new();
+    if !cmd.about.is_empty() {
+        out.push_str(wrap(cmd.about, w, 0));
+        out.push_str("\n\n");
+    }
+    out.push_str(wrap(f"Usage: {usage(cmd, path, inherited)}", w, 7));
+    out.push('\n');
+
+    let cmds: List<(str, str)> = List::new();
+    for s in cmd.subs {
+        if !s.hidden { cmds.push((s.name, s.about)); }
+    }
+    if !cmds.is_empty() && cmd.find_sub("help") is none {
+        cmds.push(("help", "Print this message or the help of the given command"));
+    }
+    let pos: List<(str, str)> = List::new();
+    for a in args {
+        if a.kind == Kind::Positional && !a.hidden {
+            let left = f"<{a.placeholder()}>" + (if a.multiple { "..." } else { "" });
+            pos.push((left, arg_help(a)));
+        }
+    }
+    let opts: List<(str, str)> = List::new();
+    for a in args {
+        if a.kind != Kind::Positional && !a.hidden { opts.push((option_left(a), arg_help(a))); }
+    }
+    let lh = !has_long(args, "help");
+    let sh = !has_short(args, 'h');
+    if lh || sh {
+        let left = if lh && sh { "-h, --help" } else if lh { "    --help" } else { "-h" };
+        opts.push((left, "Print help"));
+    }
+    if !cmd.version.is_empty() {
+        let lv = !has_long(args, "version");
+        let sv = !has_short(args, 'V');
+        if lv || sv {
+            let left = if lv && sv { "-V, --version" } else if lv { "    --version" } else { "-V" };
+            opts.push((left, "Print version"));
+        }
+    }
+    // One left column for every section, as wide as the widest entry
+    // that fits.
+    let lw = 0usize;
+    for rows in [cmds, pos, opts] {
+        for (l, _) in rows {
+            let n = l.display_width();
+            if n <= MAX_LEFT && n > lw { lw = n; }
+        }
+    }
+    section(ref out, "Commands", cmds, lw, w);
+    section(ref out, "Arguments", pos, lw, w);
+    section(ref out, "Options", opts, lw, w);
+    if !cmd.after.is_empty() {
+        out.push('\n');
+        out.push_str(wrap(cmd.after, w, 0));
+        out.push('\n');
+    }
+    out.to_str()
+}
+
+/// `title:` and its rows: the left column padded to `lw`, the help
+/// wrapped beside it. When the help would get under 24 columns it goes
+/// under the entry, indented by 10.
+fn section(ref out: StrBuf, title: str, rows: List<(str, str)>, lw: usize, w: usize) {
+    if rows.is_empty() { return; }
+    out.push_str(f"\n{title}:\n");
+    let col = 2 + lw + 2;
+    let stacked = w < col + 24;
+    for (l, h) in rows {
+        out.push_str("  ");
+        out.push_str(l);
+        if h.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        let n = l.display_width();
+        if stacked {
+            out.push('\n');
+            out.push_str(indent(wrap(h, w - 10, 0), 10));
+        } else if n > lw {
+            out.push('\n');
+            out.push_str(indent(wrap(h, w - col, 0), col));
+        } else {
+            out.push_str(" ".repeat(lw - n + 2));
+            let body = wrap(h, w - col, 0);
+            let first = true;
+            for line in body.lines() {
+                if !first {
+                    out.push('\n');
+                    if !line.is_empty() { out.push_str(" ".repeat(col)); }
+                }
+                out.push_str(line);
+                first = false;
+            }
+        }
+        out.push('\n');
+    }
+}
+
+/// Every non-empty line of `s` after `n` spaces.
+fn indent(s: str, n: usize) -> str {
+    let out = StrBuf::new();
+    let pad = " ".repeat(n);
+    let first = true;
+    for line in s.lines() {
+        if !first { out.push('\n'); }
+        if !line.is_empty() { out.push_str(pad); }
+        out.push_str(line);
+        first = false;
+    }
+    out.to_str()
+}
+
+/// `s` wrapped at `w` columns by words; lines after the first of a
+/// paragraph start with `hang` spaces. `\n` in `s` starts a new line,
+/// and a line's leading spaces are kept.
+pub(pkg) fn wrap(s: str, w: usize, hang: usize) -> str {
+    let out = StrBuf::new();
+    let firstp = true;
+    for para in s.lines() {
+        if !firstp { out.push('\n'); }
+        firstp = false;
+        let lead = para.len() - para.trim_start().len();
+        let line = StrBuf::new();
+        line.push_str(para[0:lead]);
+        let used = lead;
+        let fresh = true;
+        for word in para.split_whitespace() {
+            let n = word.display_width();
+            if !fresh && used + 1 + n > w {
+                out.push_str(line.to_str());
+                out.push('\n');
+                line = StrBuf::new();
+                line.push_str(" ".repeat(hang));
+                used = hang;
+                fresh = true;
+            }
+            if !fresh {
+                line.push(' ');
+                used += 1;
+            }
+            line.push_str(word);
+            used += n;
+            fresh = false;
+        }
+        out.push_str(line.to_str());
+    }
+    out.to_str()
+}

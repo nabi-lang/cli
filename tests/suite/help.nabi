@@ -1,0 +1,172 @@
+// The help layout: sections, alignment, wrapping, extras.
+
+use pkg::tests::suite::eq;
+use pkg::{Arg, Command};
+
+fn app() -> Command {
+    Command::new("tool")
+        .about("Build and check projects.")
+        .version("1.4.0")
+        .width(60)
+        .arg(Arg::count("verbose").short('v').help("More output; repeat for more"))
+        .arg(Arg::option("color").choices(["auto", "never"]).default("auto").help("When to color"))
+        .arg(Arg::option("config").short('c').value_name("FILE").env("TOOL_CONFIG").help("Read settings from FILE instead of the default location"))
+        .arg(Arg::flag("secret").hidden())
+        .arg(Arg::positional("paths").multiple().help("Files to work on"))
+        .subcommand(Command::new("build").about("Compile the project"))
+        .subcommand(Command::new("debug").hidden())
+        .after_help("Examples:\n  tool build -r")
+}
+
+#[test]
+fn full_layout() {
+    eq(app().render_help(), "Build and check projects.
+
+Usage: tool [OPTIONS] [PATHS]... [COMMAND]
+
+Commands:
+  build                Compile the project
+  help                 Print this message or the help of the
+                       given command
+
+Arguments:
+  <PATHS>...           Files to work on
+
+Options:
+  -v, --verbose...     More output; repeat for more
+      --color <COLOR>  When to color [possible values: auto,
+                       never] [default: auto]
+  -c, --config <FILE>  Read settings from FILE instead of
+                       the default location [env:
+                       TOOL_CONFIG]
+  -h, --help           Print help
+  -V, --version        Print version
+
+Examples:
+  tool build -r
+");
+}
+
+#[test]
+fn minimal() {
+    eq(Command::new("t").width(80).render_help(), "Usage: t [OPTIONS]\n\nOptions:\n  -h, --help  Print help\n");
+}
+
+#[test]
+fn usage_forms() {
+    let c = Command::new("t")
+        .arg(Arg::option("name").required())
+        .arg(Arg::positional("a").required())
+        .arg(Arg::positional("b"))
+        .arg(Arg::positional("hid").hidden())
+        .subcommand(Command::new("x"))
+        .subcommand_required();
+    eq(c.render_usage(), "t [OPTIONS] --name <NAME> <A> [B] <COMMAND>");
+}
+
+#[test]
+fn long_entry_goes_on_its_own_line() {
+    let c = Command::new("t").width(60).arg(Arg::option("a-very-long-option-name").value_name("SOME_VALUE").help("Help text"));
+    eq(c.render_help(), "Usage: t [OPTIONS]
+
+Options:
+      --a-very-long-option-name <SOME_VALUE>
+              Help text
+  -h, --help  Print help
+");
+}
+
+#[test]
+fn narrow_width_stacks() {
+    let c = Command::new("t").width(30).arg(Arg::flag("all").short('a').help("Show every file, hidden ones too"));
+    eq(c.render_help(), "Usage: t [OPTIONS]
+
+Options:
+  -a, --all
+          Show every file,
+          hidden ones too
+  -h, --help
+          Print help
+");
+}
+
+#[test]
+fn user_defined_help_and_version_forms() {
+    let c = Command::new("t").version("1").width(80).arg(Arg::flag("host").short('h')).arg(Arg::flag("verbose").short('V'));
+    let h = c.render_help();
+    eq(h, "Usage: t [OPTIONS]\n\nOptions:\n  -h, --host\n  -V, --verbose\n      --help     Print help\n      --version  Print version\n");
+}
+
+#[test]
+fn wide_characters_align() {
+    let c = Command::new("t").width(80).arg(Arg::positional("파일").help("입력"));
+    assert(c.render_help().contains("  <파일>      입력\n"));
+}
+
+#[test]
+fn usage_wraps_with_hang() {
+    let c = Command::new("program").width(30)
+        .arg(Arg::option("first").required()).arg(Arg::option("second").required());
+    eq(c.render_help(), "Usage: program [OPTIONS]
+       --first <FIRST>
+       --second <SECOND>
+
+Options:
+      --first <FIRST>
+      --second <SECOND>
+  -h, --help
+          Print help
+");
+}
+
+#[test]
+fn version_line() {
+    eq(app().render_version(), "tool 1.4.0\n");
+}
+
+/// The command of the README's example, and the texts it shows.
+fn pack() -> Command {
+    Command::new("pack")
+        .about("Pack files into an archive")
+        .version("0.3.0")
+        .width(80)
+        .arg(Arg::count("verbose").short('v').help("More output; repeat for more").global())
+        .subcommand(
+            Command::new("create")
+                .about("Make a new archive")
+                .arg(Arg::option("output").short('o').value_name("FILE").default("out.pack").help("Where to write"))
+                .arg(Arg::option("level").short('l').integer().env("PACK_LEVEL").help("Compression level"))
+                .arg(Arg::positional("files").required().multiple().help("Files to add")),
+        )
+        .subcommand_required()
+}
+
+#[test]
+fn readme_texts() {
+    let e = pkg::tests::suite::err(pack(), ["create", "--help"]);
+    eq(e.message(), "Make a new archive
+
+Usage: pack create [OPTIONS] <FILES>...
+
+Arguments:
+  <FILES>...           Files to add
+
+Options:
+  -o, --output <FILE>  Where to write [default: out.pack]
+  -l, --level <LEVEL>  Compression level [env: PACK_LEVEL]
+  -v, --verbose...     More output; repeat for more
+  -h, --help           Print help
+");
+    let u = pkg::tests::suite::err(pack(), ["create", "--outptu", "x"]);
+    eq(f"{u}", "error: unknown option `--outptu`; did you mean `--output`?
+
+Usage: pack create [OPTIONS] <FILES>...
+
+For more information, try `pack create --help`.
+");
+    let k = pkg::ErrorKind::MissingValue;
+    eq(pkg::tests::suite::msg(pack(), ["create", "x", "--output"], k), "`--output` needs a value: write `--output <FILE>`");
+    eq(pkg::tests::suite::err(pack(), ["create"]).message(), "missing `<FILES>`; write it as `pack create <FILES>`");
+    eq(pkg::tests::suite::err(pack(), ["craete"]).message(), "unknown command `craete`; did you mean `create`?");
+    eq(pkg::tests::suite::err(pack(), ["create", "x", "-l", "max"]).message(), "`--level <LEVEL>` takes a whole number, such as `8`, not `max`");
+}

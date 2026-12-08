@@ -1,0 +1,213 @@
+//! `Matches`: what a parse found, read back by argument name.
+
+use pkg::arg::Kind;
+use pkg::error::{CliError, ErrorKind};
+
+/// Where a value came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    /// The command line.
+    CommandLine,
+    /// The environment variable named by `Arg::env`.
+    Env,
+    /// `Arg::default`.
+    Default,
+}
+
+/// The parsed arguments of one command, and of the subcommand it ran.
+/// Reading a name the command does not define panics: it is a bug in
+/// the program, not in its input.
+///
+/// ```nabi
+/// let c = cli::Command::new("t").arg(cli::Arg::flag("all").short('a')).arg(cli::Arg::positional("dir"));
+/// let m = try! c.parse_from(["-a", "src"]);
+/// assert(m.flag("all") && m.get("dir") == "src");
+/// ```
+#[derive(Clone, Debug)]
+pub struct Matches {
+    pub(pkg) cmd: str;
+    pub(pkg) kinds: Dict<str, Kind>;
+    pub(pkg) values: Dict<str, List<str>>;
+    pub(pkg) counts: Dict<str, i64>;
+    pub(pkg) sources: Dict<str, Source>;
+    /// Display forms (`--port <PORT>`) for typed-value errors.
+    pub(pkg) shown: Dict<str, str>;
+    pub(pkg) sub_name: str | none = none;
+    /// The subcommand's matches: none or one.
+    pub(pkg) subs: List<Matches>;
+}
+
+impl Matches {
+    pub(pkg) fn new(cmd: str) -> Matches {
+        Matches {
+            cmd: cmd,
+            kinds: Dict::new(),
+            values: Dict::new(),
+            counts: Dict::new(),
+            sources: Dict::new(),
+            shown: Dict::new(),
+            subs: List::new(),
+        }
+    }
+
+    fn kind_of(self, name: str) -> Kind {
+        match self.kinds.get(name) {
+            k: Kind => k,
+            none => panic(f"`{self.cmd}` has no argument `{name}`; add it with `.arg(cli::Arg::..(\"{name}\"))`"),
+        }
+    }
+
+    /// Whether flag (or count) `name` is set.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::flag("force"));
+    /// assert(!(try! c.parse_from([])).flag("force"));
+    /// ```
+    pub fn flag(self, name: str) -> bool {
+        let k = self.kind_of(name);
+        if k != Kind::Flag && k != Kind::Count { panic(f"`{name}` takes a value: read it with `get`, not `flag`"); }
+        (self.counts.get(name) ?? 0) > 0
+    }
+
+    /// How many times count (or flag) `name` was given.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::count("verbose").short('v'));
+    /// assert((try! c.parse_from(["-v", "--verbose", "-vv"])).count("verbose") == 4);
+    /// ```
+    pub fn count(self, name: str) -> i64 {
+        let k = self.kind_of(name);
+        if k != Kind::Flag && k != Kind::Count { panic(f"`{name}` takes a value: read it with `get`, not `count`"); }
+        self.counts.get(name) ?? 0
+    }
+
+    /// The (last) value of option or positional `name`; `none` when it
+    /// has none.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("name"));
+    /// assert((try! c.parse_from([])).get("name") is none);
+    /// ```
+    pub fn get(self, name: str) -> str | none {
+        let k = self.kind_of(name);
+        if k == Kind::Flag || k == Kind::Count { panic(f"`{name}` is a flag: read it with `flag` or `count`, not `get`"); }
+        match self.values.get(name) {
+            vs: List<str> => vs.last(),
+            none => none,
+        }
+    }
+
+    /// Every value of option or positional `name`, in order; empty when
+    /// it has none.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("tag").short('t').multiple());
+    /// assert((try! c.parse_from(["-t", "a", "--tag=b"])).values("tag") == ["a", "b"]);
+    /// ```
+    pub fn values(self, name: str) -> List<str> {
+        let k = self.kind_of(name);
+        if k == Kind::Flag || k == Kind::Count { panic(f"`{name}` is a flag: read it with `flag` or `count`, not `values`"); }
+        self.values.get(name) ?? List::new()
+    }
+
+    /// Whether `name` has a value or was given, by any source.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("o").default("x"));
+    /// assert((try! c.parse_from([])).is_present("o"));
+    /// ```
+    pub fn is_present(self, name: str) -> bool {
+        _ = self.kind_of(name);
+        self.sources.contains_key(name)
+    }
+
+    /// Where the value of `name` came from; `none` when it has none.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("o").default("x"));
+    /// assert((try! c.parse_from([])).source("o") == cli::Source::Default);
+    /// assert((try! c.parse_from(["--o", "y"])).source("o") == cli::Source::CommandLine);
+    /// ```
+    pub fn source(self, name: str) -> Source | none {
+        _ = self.kind_of(name);
+        self.sources.get(name)
+    }
+
+    /// The value of `name` as an integer; `none` when it has no value.
+    /// Throws when the value is not one (an `Arg::integer` was checked
+    /// while parsing).
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("jobs").short('j'));
+    /// assert((try! (try! c.parse_from(["-j", "8"])).get_int("jobs")) == 8);
+    /// assert((try? (try! c.parse_from(["-j", "x"])).get_int("jobs")) is none);
+    /// ```
+    pub fn get_int(self, name: str) throws (CliError) -> i64 | none {
+        let v = self.get(name) ?? { return none; };
+        try pkg::parse::int_of(v) catch _ { throw self.bad_value(name, v, "a whole number, such as `8`"); }
+    }
+
+    /// The value of `name` as a number; `none` when it has no value.
+    /// Throws when the value is not one (an `Arg::number` was checked
+    /// while parsing).
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("t").arg(cli::Arg::option("ratio"));
+    /// assert((try! (try! c.parse_from(["--ratio", "0.25"])).get_f64("ratio")) == 0.25);
+    /// ```
+    pub fn get_f64(self, name: str) throws (CliError) -> f64 | none {
+        let v = self.get(name) ?? { return none; };
+        try pkg::parse::float_of(v) catch _ { throw self.bad_value(name, v, "a number, such as `0.5`"); }
+    }
+
+    fn bad_value(self, name: str, v: str, want: str) -> CliError {
+        let shown = self.shown.get(name) ?? name;
+        CliError::new(ErrorKind::InvalidValue, f"`{shown}` takes {want}, not `{v}`")
+    }
+
+    /// The subcommand that was given and its matches; `none` when none
+    /// was.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("git").subcommand(cli::Command::new("add").arg(cli::Arg::positional("path")));
+    /// let m = try! c.parse_from(["add", "x.txt"]);
+    /// if let (name, sub): (str, cli::Matches) = m.subcommand() {
+    ///     assert(name == "add" && sub.get("path") == "x.txt");
+    /// }
+    /// ```
+    pub fn subcommand(self) -> (str, Matches) | none {
+        let n = self.sub_name ?? { return none; };
+        (n, self.subs[0])
+    }
+
+    /// The name of the subcommand that was given.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("git").subcommand(cli::Command::new("status"));
+    /// assert((try! c.parse_from(["status"])).subcommand_name() == "status");
+    /// ```
+    pub fn subcommand_name(self) -> str | none { self.sub_name }
+
+    /// The matches of subcommand `name` when it was the one given.
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("git").subcommand(cli::Command::new("status").arg(cli::Arg::flag("short")));
+    /// let m = try! c.parse_from(["status", "--short"]);
+    /// assert(m.subcommand_matches("status")?.flag("short") ?? false);
+    /// ```
+    pub fn subcommand_matches(self, name: str) -> Matches | none {
+        if self.sub_name == name { self.subs[0] } else { none }
+    }
+
+    pub(pkg) fn put(ref self, name: str, v: str, src: Source) {
+        let vs = self.values.get(name) ?? List::new();
+        vs.push(v);
+        self.values.insert(name, vs);
+        self.sources.insert(name, src);
+    }
+
+    pub(pkg) fn bump(ref self, name: str, n: i64, src: Source) {
+        self.counts.insert(name, (self.counts.get(name) ?? 0) + n);
+        self.sources.insert(name, src);
+    }
+}

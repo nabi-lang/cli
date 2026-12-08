@@ -1,0 +1,12 @@
+Package {
+    name: "cli",
+    version: "0.1.0",
+    nabi_version: "0.1.14",
+    toolchain: "0.1",
+    description: "Command-line argument parsing: flags, options and subcommands, generated help, errors that say what to write, shell completions",
+    license: "MIT OR Apache-2.0",
+    repository: "https://github.com/nabi-lang/cli",
+    keywords: ["cli", "arguments", "argv", "parser", "command-line"],
+    categories: ["command-line-interface"],
+    deps: {},
+}

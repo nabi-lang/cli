@@ -1,0 +1,126 @@
+// Subcommands, nesting, aliases, globals and `help <command>`.
+
+use pkg::tests::suite::{eq, err, msg, ok};
+use pkg::{Arg, Command, ErrorKind, Matches, Source};
+
+fn git() -> Command {
+    Command::new("git")
+        .version("2.0")
+        .arg(Arg::count("verbose").short('v').global())
+        .arg(Arg::option("dir").short('C').global().default("."))
+        .arg(Arg::flag("paginate").short('p'))
+        .subcommand(
+            Command::new("remote")
+                .about("Manage remotes")
+                .subcommand(Command::new("add").arg(Arg::positional("name").required()).arg(Arg::positional("url").required()))
+                .subcommand(Command::new("remove").alias("rm").arg(Arg::positional("name").required())),
+        )
+        .subcommand(Command::new("commit").about("Record changes").arg(Arg::option("message").short('m').required()))
+        .subcommand(Command::new("gc").hidden())
+}
+
+fn sub(m: Matches) -> Matches {
+    match m.subcommand() {
+        (_, s): (str, Matches) => s,
+        none => panic("no subcommand"),
+    }
+}
+
+#[test]
+fn simple() {
+    let m = ok(git(), ["-p", "commit", "-m", "msg"]);
+    assert(m.flag("paginate"));
+    eq(m.subcommand_name() ?? "", "commit");
+    eq(sub(m).get("message") ?? "", "msg");
+    assert(m.subcommand_matches("remote") is none);
+}
+
+#[test]
+fn nested_and_alias() {
+    let m = ok(git(), ["remote", "rm", "origin"]);
+    let r = sub(m);
+    eq(r.subcommand_name() ?? "", "remove");
+    eq(sub(r).get("name") ?? "", "origin");
+    let a = sub(sub(ok(git(), ["remote", "add", "o", "https://x"])));
+    eq(a.get("url") ?? "", "https://x");
+}
+
+#[test]
+fn hidden_still_runs() {
+    eq(ok(git(), ["gc"]).subcommand_name() ?? "", "gc");
+}
+
+#[test]
+fn globals_before_and_after() {
+    let before = ok(git(), ["-vv", "-C", "/tmp", "commit", "-m", "x"]);
+    assert(before.count("verbose") == 2 && sub(before).count("verbose") == 2);
+    eq(sub(before).get("dir") ?? "", "/tmp");
+    let after = ok(git(), ["commit", "-m", "x", "-v", "-C", "/srv"]);
+    assert(after.count("verbose") == 1 && sub(after).count("verbose") == 1);
+    eq(after.get("dir") ?? "", "/srv");
+    assert(after.source("dir") == Source::CommandLine);
+    // Given at both levels: the later one wins, at both levels.
+    let both = ok(git(), ["-C", "/a", "commit", "-m", "x", "-C", "/b"]);
+    eq(both.get("dir") ?? "", "/b");
+    eq(sub(both).get("dir") ?? "", "/b");
+    // Down two levels.
+    let deep = ok(git(), ["remote", "add", "o", "u", "-v"]);
+    assert(deep.count("verbose") == 1 && sub(sub(deep)).count("verbose") == 1);
+    // Defaults reach every level.
+    eq(sub(ok(git(), ["commit", "-m", "x"])).get("dir") ?? "", ".");
+}
+
+#[test]
+fn non_global_stays_put() {
+    eq(msg(git(), ["commit", "-m", "x", "-p"], ErrorKind::UnknownOption), "unknown option `-p`");
+}
+
+#[test]
+fn unknown_command() {
+    eq(msg(git(), ["comit"], ErrorKind::UnknownCommand), "unknown command `comit`; did you mean `commit`?");
+    eq(msg(git(), ["zzz"], ErrorKind::UnknownCommand), "unknown command `zzz`; the commands are `remote`, `commit`");
+    eq(msg(git(), ["remote", "ad"], ErrorKind::UnknownCommand), "unknown command `ad`; did you mean `add`?");
+}
+
+#[test]
+fn option_of_a_subcommand() {
+    eq(msg(git(), ["--message", "x"], ErrorKind::UnknownOption), "unknown option `--message`; `git commit` takes it: write it after `commit`");
+}
+
+#[test]
+fn required_subcommand() {
+    let c = git().subcommand_required();
+    eq(msg(c, ["-v"], ErrorKind::MissingCommand), "`git` needs a command: write `git <COMMAND>`, where <COMMAND> is one of `remote`, `commit`");
+}
+
+#[test]
+fn errors_name_the_subcommand() {
+    let e = err(git(), ["commit"]);
+    eq(e.message(), "missing `--message <MESSAGE>`; write it as `git commit --message <MESSAGE>`");
+    eq(f"{e}", "error: missing `--message <MESSAGE>`; write it as `git commit --message <MESSAGE>`\n\nUsage: git commit [OPTIONS] --message <MESSAGE>\n\nFor more information, try `git commit --help`.\n");
+}
+
+#[test]
+fn help_subcommand() {
+    let top = err(git(), ["help"]);
+    assert(top.kind() == ErrorKind::Help);
+    eq(top.message(), git().render_help());
+    let e = err(git(), ["help", "remote", "add"]);
+    assert(e.message().contains("Usage: git remote add [OPTIONS] <NAME> <URL>\n"));
+    let h = err(git(), ["commit", "--help"]);
+    assert(h.message().starts_with("Record changes\n\nUsage: git commit [OPTIONS] --message <MESSAGE>\n"));
+    eq(msg(git(), ["help", "comit"], ErrorKind::UnknownCommand), "`git` has no command `comit`; did you mean `commit`?");
+}
+
+#[test]
+fn version_only_where_set() {
+    assert(err(git(), ["-V"]).kind() == ErrorKind::Version);
+    assert(err(git(), ["commit", "-V"]).kind() == ErrorKind::UnknownOption);
+}
+
+#[test]
+fn positional_named_like_a_command_after_dash_dash() {
+    let c = Command::new("t").arg(Arg::positional("x")).subcommand(Command::new("run"));
+    eq(ok(c, ["--", "run"]).get("x") ?? "", "run");
+    assert(ok(c, ["run"]).subcommand_name() == "run");
+}

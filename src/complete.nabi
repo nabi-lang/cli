@@ -1,0 +1,301 @@
+//! Shell completion scripts generated from a `Command`.
+
+use pkg::arg::{Arg, Kind};
+use pkg::command::Command;
+
+/// A shell to complete in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+    PowerShell,
+}
+
+impl Shell {
+    /// The shell called `name` (`bash`, `zsh`, `fish`, `powershell` or
+    /// `pwsh`).
+    ///
+    /// ```nabi
+    /// assert(cli::Shell::from_name("fish") == cli::Shell::Fish);
+    /// assert(cli::Shell::from_name("tcsh") is none);
+    /// ```
+    pub fn from_name(name: str) -> Shell | none {
+        match name.to_lowercase() {
+            "bash" => Shell::Bash,
+            "zsh" => Shell::Zsh,
+            "fish" => Shell::Fish,
+            "powershell" | "pwsh" => Shell::PowerShell,
+            _ => none,
+        }
+    }
+
+    /// The names `from_name` takes, for an `Arg::choices`.
+    ///
+    /// ```nabi
+    /// let a = cli::Arg::positional("shell").choices(cli::Shell::names());
+    /// assert(cli::Shell::names().len() == 4);
+    /// ```
+    pub fn names() -> List<str> { ["bash", "zsh", "fish", "powershell"] }
+}
+
+/// One command of the tree: its path of names, options and subcommands.
+struct Node {
+    path: List<str>;
+    opts: List<Arg>;
+    subs: List<Command>;
+}
+
+fn nodes(cmd: Command) -> List<Node> {
+    let out: List<Node> = List::new();
+    walk(cmd, [cmd.name], List::new(), out);
+    out
+}
+
+fn walk(cmd: Command, path: List<str>, globals: List<Arg>, out: List<Node>) {
+    let opts: List<Arg> = List::new();
+    for a in cmd.args {
+        if a.kind != Kind::Positional && !a.hidden { opts.push(a); }
+    }
+    let gs = globals.clone();
+    for g in globals {
+        if !opts.iter().any(|a| a.name == g.name) { opts.push(g); }
+    }
+    for a in cmd.args {
+        if a.global && !a.hidden && !gs.iter().any(|g| g.name == a.name) { gs.push(a); }
+    }
+    let subs: List<Command> = cmd.subs.iter().filter(|s| !s.hidden).to_list();
+    out.push(Node { path: path, opts: opts, subs: subs });
+    for s in subs {
+        let p = path.clone();
+        p.push(s.name);
+        walk(s, p, gs, out);
+    }
+}
+
+/// Every word that completes at `n`: options, then subcommands.
+fn words(n: Node) -> List<str> {
+    let out: List<str> = List::new();
+    for a in n.opts {
+        if let l: str = a.long { out.push(f"--{l}"); }
+        if let c: char = a.short { out.push(f"-{c}"); }
+    }
+    out.push("--help");
+    for s in n.subs { out.push(s.name); }
+    out
+}
+
+/// `s` in single quotes for a POSIX shell or fish.
+fn sq(s: str) -> str { "'" + s.replace("'", "'\\''") + "'" }
+
+/// `s` in single quotes for PowerShell.
+fn psq(s: str) -> str { "'" + s.replace("'", "''") + "'" }
+
+/// A name usable in a shell function name.
+fn ident(s: str) -> str {
+    let out = StrBuf::new();
+    for c in s.chars() { out.push(if c.is_ascii_alphanumeric() { c } else { '_' }); }
+    out.to_str()
+}
+
+/// The first line of `s`, for a description.
+fn line1(s: str) -> str { s.lines().next() ?? "" }
+
+impl Command {
+    /// A completion script for `shell`: options and subcommands at every
+    /// level, choices of options that have them. Install it as the
+    /// shell expects (bash: `source <(tool completions bash)`).
+    ///
+    /// ```nabi
+    /// let c = cli::Command::new("tool").arg(cli::Arg::flag("verbose")).subcommand(cli::Command::new("build"));
+    /// let s = c.completions(cli::Shell::Fish);
+    /// assert(s.contains("complete -c tool") && s.contains("-l verbose"));
+    /// ```
+    pub fn completions(self, shell: Shell) -> str {
+        match shell {
+            Shell::Bash => bash(self),
+            Shell::Zsh => zsh(self),
+            Shell::Fish => fish(self),
+            Shell::PowerShell => powershell(self),
+        }
+    }
+}
+
+fn bash(cmd: Command) -> str {
+    let f = f"_{ident(cmd.name)}";
+    let out = StrBuf::new();
+    out.push_str(f"{f}() {{\n");
+    out.push_str("    local cur prev path i w\n");
+    out.push_str("    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n");
+    out.push_str("    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n");
+    out.push_str(f"    path={sq(cmd.name)}\n");
+    out.push_str("    for ((i = 1; i < COMP_CWORD; i++)); do\n");
+    out.push_str("        w=\"${COMP_WORDS[i]}\"\n");
+    out.push_str("        case \"$path $w\" in\n");
+    for n in nodes(cmd) {
+        let p = n.path.join(" ");
+        for s in n.subs {
+            out.push_str(f"            {sq(f"{p} {s.name}")}) path={sq(f"{p} {s.name}")} ;;\n");
+            for al in s.aliases { out.push_str(f"            {sq(f"{p} {al}")}) path={sq(f"{p} {s.name}")} ;;\n"); }
+        }
+    }
+    out.push_str("        esac\n");
+    out.push_str("    done\n");
+    out.push_str("    case \"$path\" in\n");
+    for n in nodes(cmd) {
+        out.push_str(f"        {sq(n.path.join(" "))})\n");
+        out.push_str("            case \"$prev\" in\n");
+        for a in n.opts {
+            if a.kind != Kind::Option { continue; }
+            let pats: List<str> = List::new();
+            if let l: str = a.long { pats.push(f"--{l}"); }
+            if let c: char = a.short { pats.push(f"-{c}"); }
+            let ch = a.choices.join(" ");
+            let fill = if a.choices.is_empty() { "COMPREPLY=($(compgen -f -- \"$cur\"))" } else { f"COMPREPLY=($(compgen -W {sq(ch)} -- \"$cur\"))" };
+            out.push_str(f"                {pats.join("|")}) {fill}; return ;;\n");
+        }
+        out.push_str("            esac\n");
+        out.push_str(f"            COMPREPLY=($(compgen -W {sq(words(n).join(" "))} -- \"$cur\"))\n");
+        out.push_str("            ;;\n");
+    }
+    out.push_str("    esac\n");
+    out.push_str("}\n");
+    out.push_str(f"complete -o default -F {f} {cmd.name}\n");
+    out.to_str()
+}
+
+fn zsh(cmd: Command) -> str {
+    let out = StrBuf::new();
+    out.push_str(f"#compdef {cmd.name}\n\n");
+    let ns = nodes(cmd);
+    for n in ns {
+        let f = "_" + n.path.iter().map(|p| ident(p)).to_list().join("_");
+        out.push_str(f"{f}() {{\n");
+        out.push_str("    local line state\n");
+        out.push_str("    _arguments -C \\\n");
+        for a in n.opts {
+            let h = line1(a.help).replace("'", "'\\''").replace("[", "\\[").replace("]", "\\]").replace(":", "\\:");
+            let val = if a.kind == Kind::Option {
+                if a.choices.is_empty() { f":{a.placeholder()}:_files" } else { f":{a.placeholder()}:({a.choices.join(" ")})" }
+            } else {
+                ""
+            };
+            let rep = if a.kind == Kind::Count || a.multiple { "*" } else { "" };
+            if let l: str = a.long { out.push_str(f"        '{rep}--{l}[{h}]{val}' \\\n"); }
+            if let c: char = a.short { out.push_str(f"        '{rep}-{c}[{h}]{val}' \\\n"); }
+        }
+        out.push_str("        '(-h --help)'{-h,--help}'[Print help]' \\\n");
+        if n.subs.is_empty() {
+            out.push_str("        '*:file:_files'\n");
+        } else {
+            out.push_str("        '1: :->cmds' \\\n");
+            out.push_str("        '*:: :->args'\n");
+            out.push_str("    case $state in\n");
+            out.push_str("        cmds)\n");
+            out.push_str("            local -a cmds\n");
+            out.push_str("            cmds=(\n");
+            for s in n.subs {
+                let h = line1(s.about).replace("'", "'\\''").replace(":", "\\:");
+                out.push_str(f"                '{s.name}:{h}'\n");
+            }
+            out.push_str("            )\n");
+            out.push_str("            _describe command cmds\n");
+            out.push_str("            ;;\n");
+            out.push_str("        args)\n");
+            out.push_str("            case $line[1] in\n");
+            for s in n.subs {
+                let names = [s.name];
+                for al in s.aliases { names.push(al); }
+                out.push_str(f"                {names.join("|")}) {f}_{ident(s.name)} ;;\n");
+            }
+            out.push_str("            esac\n");
+            out.push_str("            ;;\n");
+            out.push_str("    esac\n");
+        }
+        out.push_str("}\n\n");
+    }
+    out.push_str(f"_{ident(cmd.name)} \"$@\"\n");
+    out.to_str()
+}
+
+fn fish(cmd: Command) -> str {
+    let out = StrBuf::new();
+    let name = cmd.name;
+    for n in nodes(cmd) {
+        // The condition: exactly this path of subcommands so far.
+        let cond = if n.path.len() == 1 {
+            let all: List<str> = n.subs.iter().map(|s| s.name).to_list();
+            if all.is_empty() { "" } else { f" -n {sq(f"not __fish_seen_subcommand_from {all.join(" ")}")}" }
+        } else {
+            let last = n.path[n.path.len() - 1];
+            let below: List<str> = n.subs.iter().map(|s| s.name).to_list();
+            let c = if below.is_empty() { f"__fish_seen_subcommand_from {last}" } else { f"__fish_seen_subcommand_from {last}; and not __fish_seen_subcommand_from {below.join(" ")}" };
+            f" -n {sq(c)}"
+        };
+        for a in n.opts {
+            let parts = StrBuf::new();
+            parts.push_str(f"complete -c {name}{cond}");
+            if let c: char = a.short { parts.push_str(f" -s {c}"); }
+            if let l: str = a.long { parts.push_str(f" -l {l}"); }
+            if a.kind == Kind::Option {
+                parts.push_str(" -r");
+                if !a.choices.is_empty() { parts.push_str(f" -f -a {sq(a.choices.join(" "))}"); }
+            }
+            if !a.help.is_empty() { parts.push_str(f" -d {sq(line1(a.help))}"); }
+            out.push_str(parts.to_str());
+            out.push('\n');
+        }
+        out.push_str(f"complete -c {name}{cond} -s h -l help -d 'Print help'\n");
+        for s in n.subs {
+            let d = if s.about.is_empty() { "" } else { f" -d {sq(line1(s.about))}" };
+            out.push_str(f"complete -c {name}{cond} -f -a {s.name}{d}\n");
+        }
+    }
+    out.to_str()
+}
+
+fn powershell(cmd: Command) -> str {
+    let out = StrBuf::new();
+    out.push_str(f"Register-ArgumentCompleter -Native -CommandName {psq(cmd.name)} -ScriptBlock {{\n");
+    out.push_str("    param($wordToComplete, $commandAst, $cursorPosition)\n");
+    out.push_str("    $path = @($commandAst.CommandElements[0].ToString())\n");
+    out.push_str("    $subs = @{\n");
+    for n in nodes(cmd) {
+        let names: List<str> = List::new();
+        for s in n.subs {
+            names.push(psq(s.name));
+            for al in s.aliases { names.push(psq(al)); }
+        }
+        if names.is_empty() { continue; }
+        out.push_str(f"        {psq(n.path.join(" "))} = @({names.join(", ")})\n");
+    }
+    out.push_str("    }\n");
+    out.push_str("    $aliases = @{\n");
+    for n in nodes(cmd) {
+        for s in n.subs {
+            for al in s.aliases { out.push_str(f"        {psq(n.path.join(" ") + " " + al)} = {psq(s.name)}\n"); }
+        }
+    }
+    out.push_str("    }\n");
+    out.push_str("    foreach ($e in $commandAst.CommandElements | Select-Object -Skip 1) {\n");
+    out.push_str("        $w = $e.ToString()\n");
+    out.push_str("        if ($e.Extent.StartOffset -ge $cursorPosition) { break }\n");
+    out.push_str("        $key = ($path -join ' ')\n");
+    out.push_str("        if ($subs[$key] -contains $w) {\n");
+    out.push_str("            $full = \"$key $w\"\n");
+    out.push_str("            if ($aliases.ContainsKey($full)) { $path = @($aliases[$full] -split ' ') } else { $path += $w }\n");
+    out.push_str("        }\n");
+    out.push_str("    }\n");
+    out.push_str("    $words = switch ($path -join ' ') {\n");
+    for n in nodes(cmd) {
+        let ws: List<str> = words(n).iter().map(|w| psq(w)).to_list();
+        out.push_str(f"        {psq(n.path.join(" "))} {{ @({ws.join(", ")}) }}\n");
+    }
+    out.push_str("        default { @() }\n");
+    out.push_str("    }\n");
+    out.push_str("    $words | Where-Object { $_ -like \"$wordToComplete*\" } | ForEach-Object {\n");
+    out.push_str("        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)\n");
+    out.push_str("    }\n");
+    out.push_str("}\n");
+    out.to_str()
+}

@@ -1,0 +1,504 @@
+//! The parser: walks the arguments against a `Command`.
+
+use pkg::arg::{Arg, Kind, ValueType};
+use pkg::command::Command;
+use pkg::error::{CliError, ErrorKind};
+use pkg::help;
+use pkg::matches::{Matches, Source};
+use pkg::suggest;
+use std::env;
+
+/// `s` as a whole number.
+pub(pkg) fn int_of(s: str) throws (ParseError) -> i64 {
+    let t = s.strip_prefix("+") ?? s;
+    try t.parse::<i64>()
+}
+
+/// `s` as a number; not `inf` or `nan` spelled out.
+pub(pkg) fn float_of(s: str) throws (ParseError) -> f64 {
+    let t = s.strip_prefix("+") ?? s;
+    try t.parse::<f64>()
+}
+
+/// Whether `s` reads as a negative number (`-3`, `-0.5`, `-1e3`).
+fn negative_number(s: str) -> bool {
+    if !s.starts_with("-") || s.len() < 2 { return false; }
+    let c = s.chars().nth(1) ?? 'x';
+    if !c.is_ascii_digit() && c != '.' { return false; }
+    (try? float_of(s)) is f64
+}
+
+/// The state of one command's parse.
+struct State {
+    cmd: Command;
+    /// The command path: `tool build`.
+    path: str;
+    /// Its own arguments, then the globals it inherited.
+    args: List<Arg>;
+    /// The global arguments of its ancestors.
+    inherited: List<Arg>;
+    vars: Dict<str, str> | none;
+    m: Matches;
+    /// Names whose values came from the parent and a later value
+    /// replaces.
+    seeded: List<str>;
+    /// Whether some short form is a digit (then `-1` is that option).
+    digit_short: bool;
+}
+
+pub(pkg) fn run(cmd: Command, args: List<str>, vars: Dict<str, str> | none) throws (CliError) -> Matches {
+    try parse_cmd(cmd, cmd.name, List::new(), args, vars, Matches::new(cmd.name), List::new())
+}
+
+fn parse_cmd(
+    cmd: Command,
+    path: str,
+    inherited: List<Arg>,
+    args: List<str>,
+    vars: Dict<str, str> | none,
+    seed: Matches,
+    seeded: List<str>,
+) throws (CliError) -> Matches {
+    let all: List<Arg> = cmd.args.clone();
+    for g in inherited {
+        if !all.iter().any(|a| a.name == g.name) { all.push(g); }
+    }
+    let st = State {
+        cmd: cmd,
+        path: path,
+        args: all,
+        inherited: inherited,
+        vars: vars,
+        m: seed,
+        seeded: seeded,
+        digit_short: false,
+    };
+    st.m.cmd = path;
+    for a in all {
+        st.m.kinds.insert(a.name, a.kind);
+        st.m.shown.insert(a.name, a.usage());
+        if let c: char = a.short {
+            if c.is_ascii_digit() { st.digit_short = true; }
+        }
+    }
+    try walk(ref st, args) catch e { throw e.within(help::usage(st.cmd, st.path, st.inherited), st.path); };
+    st.m
+}
+
+fn walk(ref st: State, args: List<str>) throws (CliError) {
+    let positionals: List<Arg> = st.cmd.args.iter().filter(|a| a.kind == Kind::Positional).to_list();
+    let pos = 0usize;
+    let only_pos = false;
+    let i = 0usize;
+    while i < args.len() {
+        let a = args[i];
+        i += 1;
+        if !only_pos && a == "--" {
+            only_pos = true;
+            continue;
+        }
+        let bare = only_pos || a == "-" || !a.starts_with("-") || (negative_number(a) && !st.digit_short);
+        if !bare {
+            if a.starts_with("--") {
+                i = try long(ref st, args, i, a[2:]);
+            } else {
+                i = try short(ref st, args, i, a);
+            }
+            continue;
+        }
+        if !only_pos && !st.cmd.subs.is_empty() {
+            if a == "help" && st.cmd.find_sub("help") is none {
+                throw try help_for(st, args[i:].to_list());
+            }
+            if let sub: Command = st.cmd.find_sub(a) {
+                try enter(ref st, sub, args[i:].to_list());
+                break;
+            }
+        }
+        if pos < positionals.len() {
+            let p = positionals[pos];
+            try add_value(ref st, p, a);
+            if !p.multiple { pos += 1; }
+            continue;
+        }
+        throw extra(st, a, positionals.len(), only_pos);
+    }
+    try finish(ref st);
+}
+
+/// The error for a bare value with no place to go.
+fn extra(st: State, a: str, takes: usize, only_pos: bool) -> CliError {
+    if !only_pos && !st.cmd.subs.is_empty() {
+        let near = suggest::closest(a, visible_subs(st.cmd));
+        let tail = match near {
+            n: str => f"; did you mean `{n}`?",
+            none => f"; the commands are {quoted(visible_subs(st.cmd))}",
+        };
+        return CliError::new(ErrorKind::UnknownCommand, f"unknown command `{a}`{tail}");
+    }
+    let why = if takes == 0 { f"`{st.path}` takes no arguments" } else { f"`{st.path}` takes at most {takes}" };
+    let tip = if a.starts_with("-") && !only_pos { "" } else { "; remove it, or quote it if it belongs to the one before" };
+    CliError::new(ErrorKind::UnexpectedArgument, f"unexpected argument `{a}`: {why}{tip}")
+}
+
+/// The names of the subcommands the help lists.
+fn visible_subs(cmd: Command) -> List<str> {
+    let out: List<str> = List::new();
+    for s in cmd.subs {
+        if !s.hidden { out.push(s.name); }
+    }
+    out
+}
+
+/// `a`, `b` and `c` in backquotes.
+pub(pkg) fn quoted(xs: List<str>) -> str {
+    let parts: List<str> = xs.iter().map(|x| f"`{x}`").to_list();
+    parts.join(", ")
+}
+
+/// `help [COMMAND..]`: the help of the command named, as an error of
+/// kind `Help`.
+fn help_for(st: State, names: List<str>) throws (CliError) -> CliError {
+    let cmd = st.cmd;
+    let path = st.path;
+    let inherited = globals_of(st);
+    for n in names {
+        let sub = cmd.find_sub(n) ?? {
+            let near = suggest::closest(n, visible_subs(cmd));
+            let tail = match near {
+                x: str => f"; did you mean `{x}`?",
+                none => f"; the commands are {quoted(visible_subs(cmd))}",
+            };
+            throw CliError::new(ErrorKind::UnknownCommand, f"`{path}` has no command `{n}`{tail}");
+        };
+        path = f"{path} {sub.name}";
+        if sub.width is none { sub.width = cmd.width; }
+        cmd = sub;
+        inherited = add_globals(inherited, sub);
+    }
+    let e = CliError::new(ErrorKind::Help, "");
+    e.text = help::help(cmd, path, inherited);
+    e
+}
+
+/// The globals a subcommand of `st.cmd` inherits.
+fn globals_of(st: State) -> List<Arg> { add_globals(st.inherited, st.cmd) }
+
+fn add_globals(inherited: List<Arg>, cmd: Command) -> List<Arg> {
+    let out: List<Arg> = inherited.clone();
+    for a in cmd.args {
+        if a.global && !out.iter().any(|g| g.name == a.name) { out.push(a); }
+    }
+    out
+}
+
+/// Parse `rest` as subcommand `sub`.
+fn enter(ref st: State, sub: Command, rest: List<str>) throws (CliError) {
+    let globals = globals_of(st);
+    let seed = Matches::new(sub.name);
+    let seeded: List<str> = List::new();
+    for g in globals {
+        if st.m.source(g.name) == Source::CommandLine {
+            seeded.push(g.name);
+            seed.sources.insert(g.name, Source::CommandLine);
+            if let vs: List<str> = st.m.values.get(g.name) { seed.values.insert(g.name, vs.clone()); }
+            if let n: i64 = st.m.counts.get(g.name) { seed.counts.insert(g.name, n); }
+        }
+    }
+    let path = f"{st.path} {sub.name}";
+    // A subcommand's help is as wide as its parent's.
+    if sub.width is none { sub.width = st.cmd.width; }
+    let sm = try parse_cmd(sub, path, globals, rest, st.vars, seed, seeded);
+    // Globals given after the subcommand count for this command too.
+    for g in globals {
+        if sm.source(g.name) == Source::CommandLine && st.m.kinds.contains_key(g.name) {
+            copy_value(ref st.m, sm, g.name);
+        }
+    }
+    st.m.sub_name = sub.name;
+    st.m.subs = [sm];
+}
+
+/// `name`'s value in `from` into `to`, replacing what `to` had.
+fn copy_value(ref to: Matches, from: Matches, name: str) {
+    to.values.remove(name);
+    to.counts.remove(name);
+    to.sources.remove(name);
+    if let vs: List<str> = from.values.get(name) { to.values.insert(name, vs.clone()); }
+    if let n: i64 = from.counts.get(name) { to.counts.insert(name, n); }
+    if let s: Source = from.sources.get(name) { to.sources.insert(name, s); }
+}
+
+/// The argument `--name` (or an alias) names.
+fn by_long(st: State, name: str) -> Arg | none {
+    for a in st.args {
+        if a.kind == Kind::Positional { continue; }
+        if a.long == name || a.aliases.contains(name) { return a; }
+    }
+    none
+}
+
+fn by_short(st: State, c: char) -> Arg | none {
+    for a in st.args {
+        if a.short == c || a.short_aliases.contains(c) { return a; }
+    }
+    none
+}
+
+/// Whether `--help` / `-h` is the built-in one.
+fn auto_help_long(st: State) -> bool { by_long(st, "help") is none }
+fn auto_help_short(st: State) -> bool { by_short(st, 'h') is none }
+fn auto_version_long(st: State) -> bool { !st.cmd.version.is_empty() && by_long(st, "version") is none }
+fn auto_version_short(st: State) -> bool { !st.cmd.version.is_empty() && by_short(st, 'V') is none }
+
+fn help_err(st: State) -> CliError {
+    let e = CliError::new(ErrorKind::Help, "");
+    e.text = help::help(st.cmd, st.path, st.inherited);
+    e
+}
+
+fn version_err(st: State) -> CliError {
+    let e = CliError::new(ErrorKind::Version, "");
+    e.text = st.cmd.render_version();
+    e
+}
+
+/// `--body` at `args[i - 1]`; the index of the next argument.
+fn long(ref st: State, args: List<str>, i: usize, body: str) throws (CliError) -> usize {
+    let (name, inline): (str, str | none) = match body.split_once("=") {
+        (n, v): (str, str) => (n, v),
+        none => (body, none),
+    };
+    let a = by_long(st, name) ?? {
+        if name == "help" && auto_help_long(st) { throw help_err(st); }
+        if name == "version" && auto_version_long(st) { throw version_err(st); }
+        throw unknown(st, f"--{name}", name);
+    };
+    match a.kind {
+        Kind::Flag | Kind::Count => {
+            if inline is str {
+                throw CliError::new(ErrorKind::UnexpectedValue, f"`--{name}` takes no value: write `--{name}`, not `--{body}`");
+            }
+            try bump(ref st, a);
+            i
+        },
+        _ => {
+            if let v: str = inline {
+                try add_value(ref st, a, v);
+                return i;
+            }
+            if i < args.len() && value_like(args[i]) {
+                try add_value(ref st, a, args[i]);
+                return i + 1;
+            }
+            throw missing_value(f"--{name}", a);
+        },
+    }
+}
+
+/// Whether `s` can be an option's value from the next argument.
+fn value_like(s: str) -> bool { !s.starts_with("-") || s == "-" || negative_number(s) }
+
+fn missing_value(given: str, a: Arg) -> CliError {
+    CliError::new(ErrorKind::MissingValue, f"`{given}` needs a value: write `{given} <{a.placeholder()}>`")
+}
+
+/// The error for an option `shown` (`--name` / `-x`) the command lacks.
+fn unknown(st: State, shown: str, name: str) -> CliError {
+    let longs: List<str> = List::new();
+    for a in st.args {
+        if a.hidden || a.kind == Kind::Positional { continue; }
+        if let l: str = a.long { longs.push(l); }
+    }
+    if auto_help_long(st) { longs.push("help"); }
+    if auto_version_long(st) { longs.push("version"); }
+    if let n: str = suggest::closest(name, longs) {
+        return CliError::new(ErrorKind::UnknownOption, f"unknown option `{shown}`; did you mean `--{n}`?");
+    }
+    // A subcommand that has it.
+    for s in st.cmd.subs {
+        if s.hidden { continue; }
+        for a in s.args {
+            if !a.hidden && a.long == name {
+                return CliError::new(ErrorKind::UnknownOption, f"unknown option `{shown}`; `{st.path} {s.name}` takes it: write it after `{s.name}`");
+            }
+        }
+    }
+    let has_pos = st.cmd.args.iter().any(|a| a.kind == Kind::Positional);
+    let tip = if has_pos { f"; to pass `{shown}` as a value, write `-- {shown}`" } else { "" };
+    CliError::new(ErrorKind::UnknownOption, f"unknown option `{shown}`{tip}")
+}
+
+/// A cluster of short options `-abc` at `args[i - 1]`.
+fn short(ref st: State, args: List<str>, i: usize, tok: str) throws (CliError) -> usize {
+    let chars: List<char> = tok.chars().to_list();
+    let j = 1usize;
+    while j < chars.len() {
+        let c = chars[j];
+        let a = by_short(st, c) ?? {
+            if c == 'h' && auto_help_short(st) { throw help_err(st); }
+            if c == 'V' && auto_version_short(st) { throw version_err(st); }
+            // `-output` for `--output`.
+            if chars.len() > 2 {
+                let rest = tok[1:];
+                let (n, _) = rest.split_once("=") ?? (rest, "");
+                if by_long(st, n) is Arg {
+                    throw CliError::new(ErrorKind::UnknownOption, f"unknown option `-{c}` in `{tok}`; for the long option write `--{rest}`");
+                }
+            }
+            throw unknown(st, f"-{c}", "");
+        };
+        if a.kind == Kind::Flag || a.kind == Kind::Count {
+            try bump(ref st, a);
+            j += 1;
+            continue;
+        }
+        // An option: the rest of the cluster is its value, else the
+        // next argument.
+        let rest = chars[j + 1:].iter().collect::<str>();
+        let v = rest.strip_prefix("=") ?? rest;
+        if !v.is_empty() || rest == "=" {
+            try add_value(ref st, a, v);
+            return i;
+        }
+        if i < args.len() && value_like(args[i]) {
+            try add_value(ref st, a, args[i]);
+            return i + 1;
+        }
+        throw missing_value(f"-{c}", a);
+    }
+    i
+}
+
+/// Drop a value inherited from the parent before the first new one.
+fn unseed(ref st: State, name: str) {
+    if !st.seeded.contains(name) { return; }
+    st.seeded.retain(|n| n != name);
+    st.m.values.remove(name);
+    st.m.counts.remove(name);
+    st.m.sources.remove(name);
+}
+
+fn bump(ref st: State, a: Arg) throws (CliError) {
+    unseed(ref st, a.name);
+    if a.kind == Kind::Flag && st.m.counts.contains_key(a.name) {
+        // `--force --force` is harmless.
+        return;
+    }
+    st.m.bump(a.name, 1, Source::CommandLine);
+}
+
+fn add_value(ref st: State, a: Arg, v: str) throws (CliError) {
+    unseed(ref st, a.name);
+    if !a.multiple && st.m.values.contains_key(a.name) {
+        throw CliError::new(ErrorKind::Repeated, f"`{a.display()}` takes one value but was given twice; keep one");
+    }
+    try check_value(a, v);
+    st.m.put(a.name, v, Source::CommandLine);
+}
+
+/// Throw unless `v` fits `a`'s choices and type.
+fn check_value(a: Arg, v: str) throws (CliError) {
+    if !a.choices.is_empty() && !a.choices.contains(v) {
+        let near = match suggest::closest(v, a.choices) {
+            n: str => f"; did you mean `{n}`?",
+            none => "",
+        };
+        throw CliError::new(ErrorKind::InvalidChoice, f"`{a.display()}` takes one of {quoted(a.choices)}, not `{v}`{near}");
+    }
+    match a.ty {
+        ValueType::Int => {
+            if (try? int_of(v)) is none {
+                throw CliError::new(ErrorKind::InvalidValue, f"`{a.usage()}` takes a whole number, such as `8`, not `{v}`");
+            }
+        },
+        ValueType::Float => {
+            if (try? float_of(v)) is none {
+                throw CliError::new(ErrorKind::InvalidValue, f"`{a.usage()}` takes a number, such as `0.5`, not `{v}`");
+            }
+        },
+        ValueType::Str => {},
+    }
+}
+
+fn env_var(st: State, name: str) -> str | none {
+    match st.vars {
+        d: Dict<str, str> => d.get(name),
+        none => try? env::var(name) ?? none,
+    }
+}
+
+/// Conflicts, requirements, environment and defaults, required
+/// arguments and subcommand.
+fn finish(ref st: State) throws (CliError) {
+    let given = |n: str| st.m.source(n) == Source::CommandLine;
+    for a in st.args {
+        if !given(a.name) { continue; }
+        for o in a.conflicts {
+            if given(o) {
+                throw CliError::new(ErrorKind::Conflict, f"`{a.display()}` cannot be used with `{shown(st, o)}`; leave one out");
+            }
+        }
+    }
+    for a in st.args {
+        if st.m.sources.contains_key(a.name) { continue; }
+        let var = a.env ?? "";
+        let ev: str | none = if var.is_empty() { none } else { env_var(st, var) };
+        if let v: str = ev {
+            if a.kind == Kind::Flag || a.kind == Kind::Count {
+                match v.trim().to_lowercase() {
+                    "1" | "true" | "yes" | "on" => st.m.bump(a.name, 1, Source::Env),
+                    "0" | "false" | "no" | "off" | "" => {},
+                    _ => throw CliError::new(ErrorKind::InvalidValue, f"`{var}` sets `{a.display()}` and takes 1, 0, true, false, yes, no, on or off, not `{v}`"),
+                }
+            } else {
+                try check_value(a, v) catch e { throw CliError::new(e.kind, f"{e.msg} (from `{var}`)"); };
+                st.m.put(a.name, v, Source::Env);
+            }
+            continue;
+        }
+        for d in a.defaults { st.m.put(a.name, d, Source::Default); }
+    }
+    for a in st.args {
+        if !given(a.name) { continue; }
+        for o in a.requires {
+            if !st.m.sources.contains_key(o) {
+                throw CliError::new(ErrorKind::MissingRequires, f"`{a.display()}` needs `{shown(st, o)}`: add `{shown_usage(st, o)}`");
+            }
+        }
+    }
+    let req_pos: List<str> = List::new();
+    for a in st.args {
+        if a.kind == Kind::Positional && a.required { req_pos.push(a.usage()); }
+        if !a.required || st.m.sources.contains_key(a.name) { continue; }
+        let how = if a.kind == Kind::Positional {
+            let line = req_pos.join(" ");
+            f"write it as `{st.path} {line}`"
+        } else {
+            f"write it as `{st.path} {a.usage()}`"
+        };
+        let env_tip = match a.env {
+            v: str => f", or set `{v}`",
+            none => "",
+        };
+        throw CliError::new(ErrorKind::MissingRequired, f"missing `{a.usage()}`; {how}{env_tip}");
+    }
+    if st.cmd.sub_required && st.m.sub_name is none && !st.cmd.subs.is_empty() {
+        throw CliError::new(ErrorKind::MissingCommand, f"`{st.path}` needs a command: write `{st.path} <COMMAND>`, where <COMMAND> is one of {quoted(visible_subs(st.cmd))}");
+    }
+}
+
+/// How argument `name` is written in messages.
+fn shown(st: State, name: str) -> str {
+    for a in st.args {
+        if a.name == name { return a.display(); }
+    }
+    name
+}
+
+fn shown_usage(st: State, name: str) -> str {
+    for a in st.args {
+        if a.name == name { return a.usage(); }
+    }
+    name
+}
