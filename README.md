@@ -17,7 +17,7 @@ zsh, fish and PowerShell come from the same description.
 nabi add cli
 ```
 
-Needs Nabi 0.1.14 or later.
+Needs Nabi 0.2 or later.
 
 ## Usage
 
